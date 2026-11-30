@@ -25,8 +25,8 @@
 //! recycled by [`victim`] frees its cache entry on the way out.
 //!
 //! Rust port of the old src/posters.c; rewritten on std::sync (a `Mutex<Store>` + `Condvar` +
-//! two `task::spawn` workers). The decoded-pixel pointer is stored as an address (usize) so the
-//! shared `Store` stays `Send`.
+//! [`POSTER_WORKERS`] `task::spawn` workers). The decoded-pixel pointer is stored as an address
+//! (usize) so the shared `Store` stays `Send`.
 //!
 //! ## Every entry point names a SERVER, and none of them assumes one
 //!
@@ -96,6 +96,19 @@ pub(crate) fn take_upload_stats() -> (u32, u64) {
 }
 
 const PT_CAP: usize = 64;
+
+/// **How many poster workers run.** Each pulls one slot and does its whole fetch+decode off-lock,
+/// so this is the number of posters that can be in flight at once. It was `2`, which suited a Plex
+/// server one LAN hop away. A Jellyfin API behind AIOStreams answers every artwork request with a
+/// `302` to a public source the fetch then follows ([`crate::http::request_image`]), so each poster
+/// is two round trips, the second over the WAN — and with two workers a grid's tiles landed one
+/// pair at a time. These workers are I/O-bound on that redirect, parked on a socket rather than
+/// burning a core, so more of them overlap the waits and the grid fills far sooner. Memory is
+/// unaffected: [`DECODE_BACKLOG_MAX`] still gates how much decoded-but-unuploaded pixel data any
+/// number of workers may hold, and the GL upload stays serialized on the main thread. Tune against
+/// the fetch-vs-decode timing probe; 6 hides a typical grid's latency without a thread per tile.
+const POSTER_WORKERS: usize = 6;
+
 /// Decoded pixels waiting for upload, independent of the persistent and GPU cache budgets.
 /// Existing active decodes can exceed this threshold; no further demand work starts until
 /// the upload queue drains. This prevents a fast disk from queuing 64 large backdrops.
@@ -161,8 +174,10 @@ const P_EVICTED: c_int = 8;
 /// an HTTP answer that is not transient, or bytes the decoder could not read.
 const P_RETRY: c_int = 7;
 
-/// Speculation may occupy one worker, never both. That leaves capacity for a visible miss that
-/// arrives after the prefetch began; workers cannot interrupt a fetch already off-lock.
+/// Speculation may occupy only this many workers at once, always fewer than [`POSTER_WORKERS`], so
+/// a visible miss that arrives after a prefetch began still finds a free worker — workers cannot
+/// interrupt a fetch already off-lock. Kept at one deliberately: navigation (on-screen demand) is
+/// what must stay responsive, so prefetch takes at most a single worker however many there are.
 const PREFETCH_OUTSTANDING_MAX: usize = 1;
 
 /// How a store lookup treats the slot it lands on. The difference IS the prefetch's safety story.
@@ -1507,7 +1522,7 @@ pub(crate) fn drain_decoded() {
             trace::handoff(i, s.gen);
             let current = s.cache_gen == nj_platform::imgcache::generation();
             // Retain the decoded-byte charge until tex::accept publishes its pending bytes.
-            // A brief double charge is safe; a gap would let both workers over-admit decodes.
+            // A brief double charge is safe; a gap would let concurrent workers over-admit decodes.
             if !current { s.state = P_FAILED; }
             (i, px, w, h, current)
         };
@@ -1674,9 +1689,9 @@ fn warn_fetch_failed(srv: ServerId, cause: ArtFail) {
     static LOGGED: [AtomicU32; NWORD] = [const { AtomicU32::new(0) }; NWORD];
     let bit = 1u32 << cause as u32;
     let word = &LOGGED[(srv.raw() as usize).min(crate::catalog::MAX_SERVERS)];
-    // fetch_or, not load-then-store: this loop runs on more than one thread (`posters_init` spawns
-    // two), so two workers can reach the same cause for the same server at once and only
-    // the one that flipped the bit may write the line.
+    // fetch_or, not load-then-store: this loop runs on more than one thread (`init` spawns
+    // `POSTER_WORKERS`), so several workers can reach the same cause for the same server at once and
+    // only the one that flipped the bit may write the line.
     if word.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
         nj_base::eventlog::log(&format!(
             "posters: art fetch FAILED on server {} - {} (permanent responses are final; transient failures retry with backoff while the tile is on screen; further ones like this are silent)",
@@ -2005,8 +2020,8 @@ pub(crate) fn init() {
         g.workers.clear();
     }
     // filter_map, not map: a refused worker is one fewer decoder, not a dead app. Artwork degrades
-    // to whatever the survivors can fetch (and to nothing at all if both are refused).
-    let handles: Vec<JoinHandle<()>> = (0..2)
+    // to whatever the survivors can fetch (and to nothing at all if every one is refused).
+    let handles: Vec<JoinHandle<()>> = (0..POSTER_WORKERS)
         .filter_map(|_| nj_base::task::spawn("poster", poster_worker))
         .collect();
     store().workers = handles;
@@ -3869,7 +3884,7 @@ mod tests {
     }
 
     /// The prefetch gate sees every stage of a fetch. If this ever loosens, the prefetch quietly
-    /// starts competing with the tiles on screen for the two workers.
+    /// starts competing with the tiles on screen for the workers.
     #[test]
     fn idle_of_sees_every_stage_of_a_fetch() {
         assert!(
