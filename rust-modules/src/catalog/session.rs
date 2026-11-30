@@ -1689,7 +1689,7 @@ pub struct ServerRef {
     /// model landed; **empty in every file written before it**, which is the whole reason
     /// [`ServerRef::origin`] has a fallback rather than an `Option`.
     ///
-    /// A Jellyfin server mounted under a subpath keeps that mount here (`Origin::url`, read back by
+    /// A Jellyfin server mounted under a path keeps that mount here (`Origin::url`, read back by
     /// `Origin::parse_mounted`); a server at the host root writes exactly its base.
     ///
     /// It is a serialized [`Origin`] and not a `scheme` beside `address` because the two are not
@@ -1720,7 +1720,7 @@ impl ServerRef {
     /// The gate stays where it is, and the `port as i32` below is the same cast those readers were
     /// already doing, kept in one documented place instead of three.
     pub fn origin(&self) -> Origin {
-        // `parse_mounted`: a Jellyfin server mounted under a subpath (AIOStreams at `/jellyfin`)
+        // `parse_mounted`: a Jellyfin server mounted under a path (AIOStreams at `/jellyfin`)
         // is stored with its mount in this URL (`Origin::url`), and must come back carrying it.
         Origin::parse_mounted(&self.origin_url)
             .unwrap_or_else(|| Origin::http(&self.address, self.port as i32))

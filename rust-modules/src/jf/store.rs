@@ -57,7 +57,7 @@ pub struct Stored {
     /// `Origin::base()` of the server — scheme, host and port, never a path.
     pub server: String,
     /// The server's mount ([`Origin::mount`]), `""` for one at the host root. Kept beside the
-    /// path-free `server` so a Jellyfin API under a subpath (AIOStreams at `/jellyfin`) is reached
+    /// path-free `server` so a Jellyfin API under a path (AIOStreams at `/jellyfin`) is reached
     /// again after a restart. A record written before this field read it as root. Stored under the
     /// key `base_path`, the name the first builds wrote, so their records still load.
     #[serde(rename = "base_path", default, skip_serializing_if = "String::is_empty")]
@@ -808,7 +808,7 @@ mod tests {
             ..Default::default() }));
     }
 
-    /// A server mounted under a subpath (AIOStreams' Jellyfin API at `/jellyfin`) keeps its mount
+    /// A server mounted under a path (AIOStreams' Jellyfin API at `/jellyfin`) keeps its mount
     /// across a store round-trip: `server` stays the path-free base, `mount` holds the mount, and
     /// `origin()` re-attaches it. The mount is written under the key `base_path`, the name the
     /// first builds wrote, so a record already on a television still loads. A record written

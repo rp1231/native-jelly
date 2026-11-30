@@ -896,7 +896,7 @@ pub(crate) unsafe fn construct(
     let dev_primary = if let Some((origin, stored)) = &jf_stored {
         Some(crate::catalog::session::ServerRef {
             address: origin.host().to_owned(), port: i64::from(origin.port()),
-            // `url()`, not `base()`: a server mounted under a subpath (AIOStreams at `/jellyfin`)
+            // `url()`, not `base()`: a server mounted under a path (AIOStreams at `/jellyfin`)
             // keeps its mount, which `ServerRef::origin` reads back with `parse_mounted`.
             origin_url: origin.url(), token: stored.token.clone(),
             tier: Some(crate::catalog::probe::configured_tier(origin.host())), ..Default::default()

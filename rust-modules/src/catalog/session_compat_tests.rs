@@ -182,7 +182,7 @@ fn a_stored_tier_round_trips_and_unknown_tiers_degrade_to_unknown() {
     );
 }
 
-/// A Jellyfin server mounted under a subpath (AIOStreams at `/jellyfin`) is stored with its mount
+/// A Jellyfin server mounted under a path (AIOStreams at `/jellyfin`) is stored with its mount
 /// in `origin` and comes back carrying it — the boot restore of a stored sign-in once reparsed a
 /// path-free URL, so every request after a restart hit the host root and the server read as
 /// unreachable. A server at the host root, and every file written before mounts, read as before.

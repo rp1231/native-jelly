@@ -488,7 +488,7 @@ fn plaintext(
         return RequestOutcome::Transport(None);
     };
     // The request line is the origin's target for `path` — its mount included — so a server
-    // mounted under a subpath (a Jellyfin API at `/jellyfin`) is reached over plaintext just as
+    // mounted under a path (a Jellyfin API at `/jellyfin`) is reached over plaintext just as
     // the TLS arm reaches it. A root server's target borrows `path` unchanged.
     let target = origin.target_for(path);
     let path: &str = &target;

@@ -1288,7 +1288,7 @@ mod tests {
         );
     }
 
-    /// A stream whose origin is mounted under a subpath (a Jellyfin API at `/jellyfin`) renders the
+    /// A stream whose origin is mounted under a path (a Jellyfin API at `/jellyfin`) renders the
     /// mount into the playback URL, and that full URL round-trips: `parse` yields a folded origin
     /// whose path starts with the mount, so a second `to_url` is byte-identical and never doubles it.
     #[test]

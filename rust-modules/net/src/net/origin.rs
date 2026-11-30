@@ -63,7 +63,7 @@
 //! **Every request URL is rendered by [`Origin::url_for`]** (or, for a transport that dials host
 //! and port itself and writes only a request line, [`Origin::target_for`]). Nothing else writes
 //! `base()` followed by a path: a caller that did would drop the mount, and a mounted server would
-//! answer every such request from the wrong place — which is the failure this fork's subpath
+//! answer every such request from the wrong place — which is the failure this fork's mount
 //! support was written to fix. `ci/check-origin-render.py` (in `make check`) holds the line.
 //!
 //! **A URL read back into an origin is FOLDED** (`GLOSSARY.md`: *Folded origin*). Once a request
