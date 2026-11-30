@@ -282,6 +282,10 @@ fn remote_info(headers: &str, direct: bool, url: Option<&str>) -> String {
 }
 
 fn negotiate_direct(lb: &JfLoopback) -> crate::catalog::Negotiated {
+    negotiate_asking(lb, true)
+}
+
+fn negotiate_asking(lb: &JfLoopback, direct_play: bool) -> crate::catalog::Negotiated {
     let client = crate::catalog::client_for(lb.sid).expect("loopback registered");
     let rk = jf_rk();
     match client.negotiate(&crate::catalog::PlaybackAsk {
@@ -292,7 +296,7 @@ fn negotiate_direct(lb: &JfLoopback) -> crate::catalog::Negotiated {
         subtitle_index: None,
         start_ticks: 0,
         ceiling: None,
-        direct_play: true,
+        direct_play,
         video_copy: true,
         forced: false,
         burn: false,
@@ -339,6 +343,41 @@ fn a_remote_source_needing_only_a_user_agent_still_plays_directly() {
     assert_eq!(n.method, crate::catalog::PlayMethod::DirectPlay, "{}", n.url);
     assert!(n.url.contains("static=true") && !n.url.contains("media.invalid"), "{}", n.url);
     assert_eq!(seen.iter().filter(|r| r.line.contains("/PlaybackInfo")).count(), 1, "{seen:?}");
+}
+
+/// A server that converts nothing (AIOStreams: remote files, `SupportsTranscoding:false`, no
+/// `TranscodingUrl`, audio tracks whose codec it only guessed — here, none) leaves direct play as
+/// the only delivery. When the local gate declined direct play for want of facts, the negotiation
+/// plays the file rather than ending `NoDeliveryMethod` — the refusal that kept every AIOStreams
+/// title, and every Continue Watching card, from playing.
+#[test]
+fn a_server_that_converts_nothing_is_played_directly() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let streams = r#"{"Type":"Video","Codec":"hevc","Index":0},{"Type":"Audio","Index":1,"DisplayTitle":"Audio 1"}"#;
+    let info = playback_info(true, "mkv", streams, None)
+        .replace(r#""SupportsTranscoding":true"#, r#""SupportsTranscoding":false"#);
+    let lb = loopback(info);
+    let n = negotiate_asking(&lb, false);
+    let seen = lb.finish();
+
+    assert_eq!(n.method, crate::catalog::PlayMethod::DirectPlay, "{}", n.url);
+    assert!(n.url.contains("static=true"), "{}", n.url);
+    assert_eq!(seen.iter().filter(|r| r.line.contains("/PlaybackInfo")).count(), 1, "{seen:?}");
+}
+
+/// A server that DOES offer a conversion keeps it when direct play was not asked for — the
+/// fallback above is for a server with nothing else to give, not a way around the local gate.
+#[test]
+fn a_conversion_the_server_offers_is_still_taken_when_direct_play_was_not_asked() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let url = format!("/videos/{JF_GUID}/stream.mkv?VideoCodec=h264&AudioCodec=aac&TranscodeReasons=VideoCodecNotSupported&PlaySessionId=ps-loopback");
+    let lb = loopback(playback_info(true, "mkv", HEVC_EAC3, Some(&url)));
+    let n = negotiate_asking(&lb, false);
+    let _ = lb.finish();
+
+    assert_eq!(n.method, crate::catalog::PlayMethod::Transcode, "{}", n.url);
 }
 
 // ---- subtitles on a conversion (W1) ---------------------------------------------------------
