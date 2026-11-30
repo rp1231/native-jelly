@@ -9,7 +9,9 @@ use crate::catalog::{Origin, Scheme};
 
 /// The origins `input` may name, best guess first. Empty when it cannot be an address at all. A
 /// path the input carries (`https://host/jellyfin`) rides along on every candidate as its
-/// [`Origin::mount`], for a Jellyfin API mounted under a subpath rather than at the host root.
+/// [`Origin::mount`], for a Jellyfin API mounted under a path rather than at the host root — but
+/// only the part of the path that is a mount: a browser URL's web-client tail is dropped first
+/// ([`api_mount`]).
 pub fn candidates(input: &str) -> Vec<Origin> {
     let s = input.trim();
     let (scheme, rest) = match s.split_once("://") {
@@ -27,12 +29,14 @@ pub fn candidates(input: &str) -> Vec<Origin> {
         return Vec::new();
     }
     // The mount a typed URL carries (`https://host/jellyfin`): every candidate shares it, and
-    // `with_mount` normalizes it (a bare `/` or none means the host root). A `?`/`#` with no
-    // `/` is not a path. See `Origin::mount`.
-    let mount = match rest.find(['/', '?', '#']) {
+    // `with_mount` normalizes the edges (a bare `/` or none means the host root). A `?`/`#` with no
+    // `/` is not a path. `api_mount` keeps only the part that is a mount — not a pasted browser
+    // URL's web-client tail. See `Origin::mount`.
+    let raw_path = match rest.find(['/', '?', '#']) {
         Some(i) if rest.as_bytes()[i] == b'/' => rest[i..].split(['?', '#']).next().unwrap_or(""),
         _ => "",
     };
+    let mount = api_mount(raw_path);
     let plain = |p: i32| (false, p);
     let tls = |p: i32| (true, p);
     let tries: Vec<(bool, i32)> = match (scheme, port) {
@@ -51,6 +55,43 @@ pub fn candidates(input: &str) -> Vec<Origin> {
                 .with_mount(mount)
         })
         .collect()
+}
+
+/// The API mount a typed URL's path names — which is NOT every path. Jellyfin serves its web
+/// client under `<mount>/web`, so the address a person copies from a browser — `…/web/index.html`,
+/// or `…/jellyfin/web/index.html` — carries the web path, not a mount. Reading it as one sent every
+/// API request under `/web/index.html`, and the server read as unreachable. The API lives at the
+/// mount root, so the mount is the path with any `/web` SEGMENT and everything after it removed,
+/// then a trailing web file (`…/index.html`) dropped. `/jellyfin` and `""` are returned unchanged.
+fn api_mount(path: &str) -> &str {
+    let core = web_segment(path).map_or(path, |i| &path[..i]);
+    match core.rfind('/') {
+        Some(slash) if is_web_file(&core[slash + 1..]) => &core[..slash],
+        _ => core,
+    }
+}
+
+/// The byte index of a `/web` PATH SEGMENT in `path` (Jellyfin's web client) — `/web` followed by
+/// `/` or the end, so `/webhook` and `/jellyfin` do not match — or `None`. `path` has had any
+/// query and fragment removed already, so only `/` and the end bound a segment.
+fn web_segment(path: &str) -> Option<usize> {
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = path[i..].find("/web") {
+        let at = i + rel;
+        match bytes.get(at + 4) {
+            None | Some(b'/') => return Some(at),
+            _ => i = at + 4,
+        }
+    }
+    None
+}
+
+/// Does a path segment name a web page (`.html`/`.htm`)? No Jellyfin mount ends in one, so a
+/// trailing such segment is a browser URL's tail, not part of the mount.
+fn is_web_file(seg: &str) -> bool {
+    let s = seg.to_ascii_lowercase();
+    s.ends_with(".html") || s.ends_with(".htm")
 }
 
 /// `host[:port]`, a v6 literal bracketed. `None` for a written port that is not dialable.
@@ -95,7 +136,25 @@ mod tests {
     #[test]
     fn a_whole_url_is_taken_at_its_word() {
         assert_eq!(bases("http://10.0.0.2:8096"), ["http://10.0.0.2:8096"]);
-        assert_eq!(bases("  HTTPS://jf.example.com:8443/web/index.html "), ["https://jf.example.com:8443"]);
+        let c = candidates("  HTTPS://jf.example.com:8443/web/index.html ");
+        assert_eq!(c.iter().map(Origin::base).collect::<Vec<_>>(), ["https://jf.example.com:8443"]);
+        // The web-client tail is NOT a mount — every API call would otherwise go under it.
+        assert!(c.iter().all(|o| o.mount() == ""), "a /web URL names the host root, not a mount");
+    }
+
+    #[test]
+    fn a_web_client_url_is_not_read_as_a_mount() {
+        // Jellyfin's web client lives under `<mount>/web`; a pasted browser address carries it.
+        let root = |u: &str| candidates(u)[0].mount().to_owned();
+        assert_eq!(root("https://host/web/index.html"), "", "root server, web client tail");
+        assert_eq!(root("https://host/web/index.html#!/home.html"), "", "with a SPA fragment");
+        assert_eq!(root("https://host/web/"), "");
+        assert_eq!(root("https://host/index.html"), "", "a bare web page at the root");
+        // A real mount is kept, web-client tail or not.
+        assert_eq!(root("https://host/jellyfin/web/index.html"), "/jellyfin", "mount, then web client");
+        assert_eq!(root("https://host/jellyfin"), "/jellyfin");
+        // `/webhook` is a mount, not the `/web` segment.
+        assert_eq!(root("https://host/webhook"), "/webhook");
     }
 
     #[test]
