@@ -53,6 +53,27 @@
 //! `base() == "http://[::1]:32400"` is pinned by a test, because the failure mode without it is
 //! silent: URL construction keeps looking right while name resolution quietly stops working.
 //!
+//! ## The mount, and the one place a request URL is rendered
+//!
+//! A server need not sit at its host's root: AIOStreams serves its Jellyfin API under `/jellyfin`.
+//! That path is the origin's [`Origin::mount`] (`GLOSSARY.md`: *Mount*). It is part of how a server
+//! is REACHED, never of how it is identified: [`Origin::base`] — the dial authority, the TLS name
+//! source, the cache and persistence key — never carries it.
+//!
+//! **Every request URL is rendered by [`Origin::url_for`]** (or, for a transport that dials host
+//! and port itself and writes only a request line, [`Origin::target_for`]). Nothing else writes
+//! `base()` followed by a path: a caller that did would drop the mount, and a mounted server would
+//! answer every such request from the wrong place — which is the failure this fork's subpath
+//! support was written to fix. `ci/check-origin-render.py` (in `make check`) holds the line.
+//!
+//! **A URL read back into an origin is FOLDED** (`GLOSSARY.md`: *Folded origin*). Once a request
+//! URL is a string, nothing in it says where the mount ends and the request begins, so
+//! [`split`] — and through it `StreamUrl::parse` and the media plane — keeps the whole path as the
+//! request and returns an origin with an empty mount. That is correct, not lossy: a URL that
+//! [`Origin::url_for`] rendered, split and rendered again, comes back byte for byte. Only a STORED server
+//! address, which by construction is an origin and nothing more, is read back with its mount
+//! ([`Origin::parse_mounted`]).
+//!
 //! ## This is a PMS origin parser, not a general URL parser
 //!
 //! Two deliberate narrowings, both because every origin in this app is a Plex server's:
@@ -125,17 +146,17 @@ pub fn dial_port(p: i64) -> Option<i32> {
     (1..=65535).contains(&p).then_some(p as i32)
 }
 
-/// **One server's address, completely.** Scheme, host and port — plus an optional [`base_path`]
-/// for a server that does not sit at the host root (a Jellyfin API mounted under a subpath, e.g.
-/// AIOStreams at `/jellyfin`). [`base`] stays scheme + host + port with no path, query or trailing
-/// slash — it is the dial authority, the TLS name source and the persisted/identity form — while
-/// [`base_path`] is prepended to a request's root-relative path at the one spot each plane turns a
-/// `(origin, path)` pair into a dialable URL. An origin at the host root carries `""` and behaves
+/// **One server's address, completely.** Scheme, host and port — plus a [`mount`] for a server
+/// that does not sit at the host root (AIOStreams' Jellyfin API at `/jellyfin`). [`base`] stays
+/// scheme + host + port with no path, query or trailing slash — it is the dial authority, the TLS
+/// name source and the persisted/identity form — while a request URL is rendered by [`url_for`],
+/// which puts the mount between the two. An origin at the host root has an empty mount and renders
 /// exactly as before. See the module doc for the bracket invariant on [`Origin::host`] vs
-/// [`Origin::authority`].
+/// [`Origin::authority`], and for the folded origin a URL is read back as.
 ///
 /// [`base`]: Origin::base
-/// [`base_path`]: Origin::base_path
+/// [`mount`]: Origin::mount
+/// [`url_for`]: Origin::url_for
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
     scheme: Scheme,
@@ -150,14 +171,14 @@ pub struct Origin {
     /// total by design and gated by `Session::can_go_local` instead (its doc says why). The
     /// narrowing lives in [`dial_port`] and at the gates, not in this field.
     port: i32,
-    /// **The path prefix every request to this server is mounted under**, or `""` for a server at
-    /// the host root. Normalized to a leading `/` and no trailing `/` (so `""` and `"/"` both mean
+    /// **The path every request to this server is mounted under**, or `""` for a server at the
+    /// host root. Normalized to a leading `/` and no trailing `/` (so `""` and `"/"` both mean
     /// root). It is NOT part of [`Origin::base`] — a server is still identified, dialled and cached
-    /// by base — only of the dialable URL, so two servers at the same authority but different mount
-    /// paths are still distinct origins (it is part of equality). Carried by [`Origin::parse`] and
-    /// set explicitly with [`Origin::with_base_path`]; the `(host, port)` constructors leave it
-    /// empty.
-    base_path: String,
+    /// by base — only of a rendered request URL, so two servers at the same authority but different
+    /// mounts are still distinct origins (it is part of equality). Set by [`Origin::with_mount`]
+    /// and [`Origin::parse_mounted`]; every other constructor, [`Origin::parse`] included, leaves
+    /// it empty.
+    mount: String,
 }
 
 impl Origin {
@@ -170,7 +191,7 @@ impl Origin {
             scheme,
             host: unbracket(host).to_owned(),
             port,
-            base_path: String::new(),
+            mount: String::new(),
         }
     }
 
@@ -258,41 +279,59 @@ impl Origin {
         format!("{}://{}", self.scheme.as_str(), self.authority())
     }
 
-    /// **The mount path prefixed to a request's root-relative path**, `""` for a server at the host
-    /// root. Always either empty or a leading-`/`, no-trailing-`/` string (see the field). Callers
-    /// that turn a `(origin, path)` pair into a dialable URL write `base() + base_path() + path`;
-    /// everything that identifies, dials or caches a server keeps using [`base`](Origin::base)
-    /// alone, which never carries it.
-    pub fn base_path(&self) -> &str {
-        &self.base_path
+    /// **The path this server's API is mounted under**, `""` for a server at the host root. Always
+    /// either empty or a leading-`/`, no-trailing-`/` string (see the field). Read it to store or
+    /// compare a server; to reach one, render through [`Origin::url_for`], never by hand.
+    pub fn mount(&self) -> &str {
+        &self.mount
     }
 
-    /// **Return this origin carrying `base_path` as its mount prefix.** Normalizes to the field's
-    /// invariant: trailing slashes dropped, a bare `/` (or empty) becoming `""`, and a missing
-    /// leading slash added. The entry point for re-attaching a prefix to an origin parsed back from
-    /// its path-free [`base`](Origin::base) (the persisted server string).
-    pub fn with_base_path(mut self, base_path: &str) -> Origin {
-        self.base_path = normalize_base_path(base_path);
+    /// **Return this origin mounted at `mount`.** Normalizes to the field's invariant: trailing
+    /// slashes dropped, a bare `/` (or empty) becoming `""`, and a missing leading slash added. The
+    /// entry point for re-attaching a mount to an origin parsed back from its path-free
+    /// [`base`](Origin::base) (the persisted server string).
+    pub fn with_mount(mut self, mount: &str) -> Origin {
+        self.mount = normalize_mount(mount);
         self
     }
 
-    /// **The URL this server is reached at, mount included** — [`base`](Origin::base) +
-    /// [`base_path`](Origin::base_path), so `https://host:443/jellyfin` for a mounted server and
-    /// exactly `base()` for one at the host root. The form a stored server address takes
-    /// (`session::ServerRef::origin_url`), and what [`Origin::parse_mounted`] reads back.
-    pub fn url(&self) -> String {
-        format!("{}{}", self.base(), self.base_path)
+    /// **The request target for `path`** — the mount followed by `path`, which is root-relative and
+    /// may carry a query. For a transport that dials [`host`](Origin::host) and
+    /// [`port`](Origin::port) itself and writes only the request line (the plaintext arms). Borrows
+    /// `path` unchanged for a server at the host root, so the common case allocates nothing.
+    pub fn target_for<'a>(&self, path: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.mount.is_empty() {
+            std::borrow::Cow::Borrowed(path)
+        } else {
+            std::borrow::Cow::Owned(format!("{}{path}", self.mount))
+        }
     }
 
-    /// [`Origin::parse`], keeping the URL's path as the mount ([`Origin::base_path`]) instead of
-    /// ignoring it — the inverse of [`Origin::url`]. For a reader of a STORED server address, which
-    /// must come back as the server it named; `parse` itself still ignores a path, because most of
-    /// its callers hand it a URL whose path is a request, not a mount. A query or fragment is not
-    /// part of a mount and is dropped.
+    /// **The URL a request for `path` is sent to** — [`base`](Origin::base) +
+    /// [`target_for`](Origin::target_for)`(path)`, so `https://host:443/jellyfin/System/Info/Public`
+    /// for a mounted server. The one place a request URL is rendered (module doc); every transport
+    /// that hands a whole URL to libcurl, and every stored playback URL, comes from here.
+    pub fn url_for(&self, path: &str) -> String {
+        format!("{}{}", self.base(), self.target_for(path))
+    }
+
+    /// **The URL this server is reached at, mount included** — [`url_for`](Origin::url_for) of no
+    /// path, so `https://host:443/jellyfin` for a mounted server and exactly `base()` for one at
+    /// the host root. The form a stored server address takes (`session::ServerRef::origin_url`),
+    /// and what [`Origin::parse_mounted`] reads back.
+    pub fn url(&self) -> String {
+        self.url_for("")
+    }
+
+    /// [`Origin::parse`], keeping the URL's path as the mount instead of ignoring it — the inverse
+    /// of [`Origin::url`]. For a reader of a STORED server address, which must come back as the
+    /// server it named; `parse` itself still ignores a path, because most of its callers hand it a
+    /// URL whose path is a request, not a mount (module doc: the folded origin). A query or
+    /// fragment is not part of a mount and is dropped.
     pub fn parse_mounted(url: &str) -> Option<Origin> {
         let path = Parts::of(url).path;
         let mount = path.split(['?', '#']).next().unwrap_or("");
-        Origin::parse(url).map(|o| o.with_base_path(mount))
+        Origin::parse(url).map(|o| o.with_mount(mount))
     }
 
     /// **How an origin is written in the EVENT LOG** — the authority alone for a plaintext origin,
@@ -320,10 +359,10 @@ impl Origin {
     }
 }
 
-/// Normalize a mount path to the [`Origin::base_path`] invariant: a single leading `/` and no
-/// trailing `/`, with a bare `/` or an empty string collapsing to `""` (the host root). Edge
-/// slashes only — an internal `//` is left as the caller wrote it.
-fn normalize_base_path(p: &str) -> String {
+/// Normalize a mount to the [`Origin::mount`] invariant: a single leading `/` and no trailing `/`,
+/// with a bare `/` or an empty string collapsing to `""` (the host root). Edge slashes only — an
+/// internal `//` is left as the caller wrote it.
+fn normalize_mount(p: &str) -> String {
     let core = p.trim_matches('/');
     if core.is_empty() {
         String::new()
@@ -340,6 +379,10 @@ fn normalize_base_path(p: &str) -> String {
 /// is discarded rather than mistaken for a host, and a port that is absent or undialable becomes
 /// [`DEFAULT_PORT`] rather than wrapping into a port nobody wrote down (which is
 /// [`dial_port`]'s reason for existing, one step downstream).
+///
+/// **The origin it returns is FOLDED** (module doc): its mount is empty and the whole path,
+/// a server's mount included, is the request. A URL [`Origin::url_for`] rendered therefore splits
+/// and renders back byte for byte.
 pub fn split(url: &str) -> (Origin, &str) {
     let p = Parts::of(url);
     (
@@ -601,57 +644,87 @@ fn is_v6_literal(host: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// A mount path rides as `base_path` without touching `base()`: the dial authority, the TLS
-    /// name and the persisted/identity form stay path-free, while a `(origin, path)` pair renders
-    /// with the prefix. Two origins differing only in the prefix are distinct.
+    /// A mount rides beside `base()` without touching it: the dial authority, the TLS name and the
+    /// persisted/identity form stay path-free. Two origins differing only in the mount are distinct.
     #[test]
-    fn a_base_path_is_carried_without_disturbing_base() {
+    fn a_mount_is_carried_without_disturbing_base() {
         let root = Origin::parse("https://aio.example.com:443").unwrap();
-        assert_eq!(root.base_path(), "", "an origin with no prefix carries none");
+        assert_eq!(root.mount(), "", "an origin with no mount carries none");
 
-        let mounted = root.clone().with_base_path("/jellyfin");
+        let mounted = root.clone().with_mount("/jellyfin");
         // base() — the dial authority, cert name, cache key and persisted form — is unchanged.
         assert_eq!(mounted.base(), "https://aio.example.com:443");
         assert_eq!(mounted.host(), root.host());
-        assert_eq!(mounted.base_path(), "/jellyfin");
-        // The rendered request target is base() + base_path() + path.
-        assert_eq!(
-            format!("{}{}{}", mounted.base(), mounted.base_path(), "/System/Info/Public"),
-            "https://aio.example.com:443/jellyfin/System/Info/Public"
-        );
+        assert_eq!(mounted.mount(), "/jellyfin");
         // Same authority, different mount = different origin.
         assert_ne!(mounted, root);
+    }
+
+    /// `url_for` is the one render of a request URL: the mount sits between `base()` and the path,
+    /// and a root server renders exactly `base() + path`. `target_for` is the same render without
+    /// the authority, and borrows the path untouched — no allocation — for a root server.
+    #[test]
+    fn url_for_and_target_for_put_the_mount_between_base_and_path() {
+        let mounted = Origin::parse("https://aio.example.com:443").unwrap().with_mount("/jellyfin");
+        assert_eq!(
+            mounted.url_for("/System/Info/Public"),
+            "https://aio.example.com:443/jellyfin/System/Info/Public"
+        );
+        assert_eq!(mounted.target_for("/Items?x=1"), "/jellyfin/Items?x=1");
+
+        let root = Origin::http("10.0.0.2", 8096);
+        assert_eq!(root.url_for("/System/Info/Public"), "http://10.0.0.2:8096/System/Info/Public");
+        assert!(
+            matches!(root.target_for("/Items"), std::borrow::Cow::Borrowed("/Items")),
+            "a root server's request target is the path itself, borrowed"
+        );
+        // A v6 literal is bracketed in the rendered URL, as `base()` always does.
+        assert_eq!(Origin::http("::1", 8096).with_mount("/jf").url_for("/x"), "http://[::1]:8096/jf/x");
+    }
+
+    /// A URL read back into an origin is FOLDED: `split` keeps the whole path — mount included — as
+    /// the request and returns an origin with an empty mount, and rendering that pair again gives
+    /// the same URL byte for byte. So the media plane, which only ever sees URLs, can never double
+    /// a mount or drop one.
+    #[test]
+    fn a_split_url_is_a_folded_origin_that_renders_back_unchanged() {
+        let mounted = Origin::parse("https://aio.example.com:443").unwrap().with_mount("/jellyfin");
+        let url = mounted.url_for("/Videos/abc/stream.mkv?static=true");
+        let (folded, path) = split(&url);
+        assert_eq!(folded.mount(), "", "a split URL carries no mount of its own");
+        assert_eq!(path, "/jellyfin/Videos/abc/stream.mkv?static=true");
+        assert_eq!(folded.url_for(path), url);
     }
 
     /// `url()` and `parse_mounted()` are inverses: a stored server address keeps its mount, while
     /// `parse` still ignores a path (most callers pass a request URL, not a mount).
     #[test]
     fn a_mounted_url_round_trips_and_parse_still_ignores_paths() {
-        let mounted = Origin::parse("https://aio.example.com:443").unwrap().with_base_path("/jellyfin");
+        let mounted = Origin::parse("https://aio.example.com:443").unwrap().with_mount("/jellyfin");
         assert_eq!(mounted.url(), "https://aio.example.com:443/jellyfin");
         assert_eq!(Origin::parse_mounted(&mounted.url()), Some(mounted.clone()));
         assert_eq!(
-            Origin::parse_mounted("https://aio.example.com:443/jellyfin/?x=1#f").unwrap().base_path(),
+            Origin::parse_mounted("https://aio.example.com:443/jellyfin/?x=1#f").unwrap().mount(),
             "/jellyfin",
             "a query or fragment is not part of a mount"
         );
         let root = Origin::http("10.0.0.2", 8096);
         assert_eq!(root.url(), root.base(), "a root server's url is its base");
         assert_eq!(Origin::parse_mounted(&root.url()), Some(root));
-        assert_eq!(Origin::parse("https://aio.example.com:443/jellyfin").unwrap().base_path(), "");
+        assert_eq!(Origin::parse("https://aio.example.com:443/jellyfin").unwrap().mount(), "");
     }
 
-    /// `with_base_path` normalizes to one leading slash and no trailing one; a bare `/` or empty
-    /// string is the host root. This is what lets `Stored::origin` re-attach a stored prefix.
+    /// `with_mount` normalizes to one leading slash and no trailing one; a bare `/` or empty
+    /// string is the host root. This is what lets `Stored::origin` re-attach a stored mount.
     #[test]
-    fn with_base_path_normalizes_to_the_field_invariant() {
+    fn with_mount_normalizes_to_the_field_invariant() {
         let o = || Origin::http("10.0.0.2", 8096);
-        assert_eq!(o().with_base_path("/jellyfin").base_path(), "/jellyfin");
-        assert_eq!(o().with_base_path("jellyfin").base_path(), "/jellyfin");
-        assert_eq!(o().with_base_path("/jellyfin/").base_path(), "/jellyfin");
-        assert_eq!(o().with_base_path("/a/b/").base_path(), "/a/b");
-        assert_eq!(o().with_base_path("/").base_path(), "");
-        assert_eq!(o().with_base_path("").base_path(), "");
+        assert_eq!(o().with_mount("/jellyfin").mount(), "/jellyfin");
+        assert_eq!(o().with_mount("jellyfin").mount(), "/jellyfin");
+        assert_eq!(o().with_mount("/jellyfin/").mount(), "/jellyfin");
+        assert_eq!(o().with_mount("/a/b/").mount(), "/a/b");
+        assert_eq!(o().with_mount("/").mount(), "");
+        assert_eq!(o().with_mount("").mount(), "");
     }
 
     /// `parse_connection` falls back to the connection's advertised port for a portless custom URL,

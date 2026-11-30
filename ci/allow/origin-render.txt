@@ -1,0 +1,6 @@
+# count: 0
+# The origin-render gate's list (ci/check-origin-render.py): a file that may still hold request
+# URLs rendered by hand from `Origin::base()`, as `path<TAB>count`. It only shrinks: a file holding
+# more than its count fails as a new render, and one holding fewer fails as stale until the count
+# is lowered. A new render is fixed by calling `Origin::url_for` (or `target_for`), never by adding
+# a line here.

@@ -52,6 +52,9 @@ pub fn is_redirect(status: c_int) -> bool {
 }
 
 /// One request target: an origin plus an absolute path with optional query (no fragment).
+///
+/// The media plane builds these from URLs, so `origin` is a FOLDED origin (`Origin`'s module
+/// doc): a server's mount, if it has one, is already the start of `path`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub origin: Origin,
@@ -61,7 +64,7 @@ pub struct Target {
 impl Target {
     /// The full URL, for the curl source. Carries whatever query the target has — never log it.
     pub fn url(&self) -> String {
-        format!("{}{}", self.origin.base(), self.path)
+        self.origin.url_for(&self.path)
     }
 }
 

@@ -73,6 +73,15 @@ for plaintext or `curlio.rs` for HTTPS. One dev-only caller also still throws an
 to `register_origin`. (It was `ui/alt_sources.rs`'s until restructure phase 10 moved the *Also
 available* store to the data layer beside the resolve that fills it.)
 
+**A server may be MOUNTED under a path, and only `Origin::url_for` renders a request to it.**
+AIOStreams serves its Jellyfin API at `/jellyfin`; that path is the origin's `mount()`
+(`GLOSSARY.md`), and `base()` never carries it. So a request URL is `origin.url_for(path)` — or
+`origin.target_for(path)` on a plaintext arm that dials host and port itself — and never
+`format!("{}{}", origin.base(), path)`, which drops the mount; `ci/check-origin-render.py` (in
+`make check`) fails on that shape. A URL read back into parts (`StreamUrl::parse`, the media plane)
+yields a FOLDED origin: empty mount, the mount at the start of the path. `net/origin.rs`'s module
+doc has the whole rule.
+
 **A `plex.direct` origin is dialled at the address plex.tv advertised beside it, with no DNS.**
 `origin::ResolvePin` (2026-09-05) is the offline-mode fix: the persisted origin for the household's
 own server is normally `https://192-168-0-10.<hash>.plex.direct:32400`, a name only Plex's public

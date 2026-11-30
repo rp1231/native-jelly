@@ -487,16 +487,11 @@ fn plaintext(
     let Ok(host_c) = std::ffi::CString::new(origin.host()) else {
         return RequestOutcome::Transport(None);
     };
-    // The request line carries `base_path` + `path`, so a server mounted under a subpath (a
-    // Jellyfin API at `/jellyfin`) is reached over plaintext just as the TLS arm reaches it. A
-    // root server's prefix is `""`, leaving the path — and this allocation — untouched.
-    let prefixed;
-    let path = if origin.base_path().is_empty() {
-        path
-    } else {
-        prefixed = format!("{}{}", origin.base_path(), path);
-        &prefixed
-    };
+    // The request line is the origin's target for `path` — its mount included — so a server
+    // mounted under a subpath (a Jellyfin API at `/jellyfin`) is reached over plaintext just as
+    // the TLS arm reaches it. A root server's target borrows `path` unchanged.
+    let target = origin.target_for(path);
+    let path: &str = &target;
     let Ok(path_c) = std::ffi::CString::new(path) else {
         return RequestOutcome::Transport(None);
     };
@@ -704,7 +699,7 @@ fn plaintext(
 
 /// The TLS arm: [`nj_net::net`]'s libcurl.
 ///
-/// The URL is `origin.base()` + `origin.base_path()` + `path`, so the authority is the one the origin PARSED — the
+/// The URL is `origin.url_for(path)`, so the authority is the one the origin PARSED — the
 /// `plex.direct` name a certificate is issued for, bracketed if it is a v6 literal — and never a
 /// pair reassembled from an address. `net` verifies peer and host (`SSL_VERIFYPEER` +
 /// `SSL_VERIFYHOST=2`) — with one exception, `net::keypin`'s wrong-clock retry, which replaces the
@@ -727,7 +722,7 @@ fn tls(
     pin: Option<&ResolvePin>,
     request_body: &[u8],
 ) -> RequestOutcome {
-    let url = format!("{}{}{}", origin.base(), origin.base_path(), path);
+    let url = origin.url_for(path);
     let resolve = pin
         .filter(|p| p.host() == origin.host() && p.port() == origin.port())
         .map(nj_net::net::resolve::entry_of);

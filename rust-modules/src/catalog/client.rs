@@ -973,7 +973,7 @@ impl StreamUrl {
     /// origin, and a v6 literal (which must be BRACKETED in a URL and BARE at the resolver — see
     /// [`Origin`]).
     pub fn to_url(&self) -> String {
-        format!("{}{}{}", self.origin.base(), self.origin.base_path(), self.path)
+        self.origin.url_for(&self.path)
     }
 
     /// Parse an EXTERNAL full URL (the `/tmp/nativejelly-url` override) back into parts —
@@ -984,6 +984,10 @@ impl StreamUrl {
     /// rather than [`Origin::parse`] — the defaults are the ones this function has always had (no
     /// scheme means `http`, no port means 32400), and an undialable port becomes the default
     /// instead of wrapping into one nobody wrote down.
+    ///
+    /// **The origin it returns is FOLDED** (`Origin`'s module doc): a mounted server's mount is the
+    /// start of `path`, and `origin.mount()` is empty, so [`StreamUrl::to_url`] renders the same
+    /// URL back and can never double or drop a mount.
     pub fn parse(url: &str) -> StreamUrl {
         let (origin, path) = super::origin::split(url);
         StreamUrl {
@@ -1285,19 +1289,19 @@ mod tests {
     }
 
     /// A stream whose origin is mounted under a subpath (a Jellyfin API at `/jellyfin`) renders the
-    /// prefix into the playback URL, and that full URL round-trips: `split` folds the prefix into
-    /// the path, so a second `to_url` is byte-identical and never doubles it.
+    /// mount into the playback URL, and that full URL round-trips: `parse` yields a folded origin
+    /// whose path starts with the mount, so a second `to_url` is byte-identical and never doubles it.
     #[test]
-    fn a_stream_url_carries_the_origin_base_path() {
+    fn a_stream_url_carries_the_origin_mount() {
         let s = StreamUrl {
-            origin: Origin::parse("https://aio.example.com:443").unwrap().with_base_path("/jellyfin"),
+            origin: Origin::parse("https://aio.example.com:443").unwrap().with_mount("/jellyfin"),
             path: "/Videos/abc/stream.mkv?static=true".into(),
         };
         assert_eq!(s.to_url(), "https://aio.example.com:443/jellyfin/Videos/abc/stream.mkv?static=true");
-        // The engine splits the stored URL back; the prefix lives in the path now, base_path is
-        // empty, and rendering it again is identical (no double prefix).
+        // The engine splits the stored URL back: the origin is folded (empty mount, the mount at
+        // the start of the path), and rendering it again is identical (no double mount).
         let round = StreamUrl::parse(&s.to_url());
-        assert_eq!(round.origin.base_path(), "");
+        assert_eq!(round.origin.mount(), "");
         assert_eq!(round.path, "/jellyfin/Videos/abc/stream.mkv?static=true");
         assert_eq!(round.to_url(), s.to_url());
     }

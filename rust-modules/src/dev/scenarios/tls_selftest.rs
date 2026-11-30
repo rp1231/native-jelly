@@ -225,7 +225,7 @@ impl Selftest {
             Ok(res) => res,
             Err(e) => return refused(format!("open={e:?}")),
         };
-        let url = format!("{}/identity", self.cfg.origin.base());
+        let url = self.cfg.origin.url_for("/identity");
         let until = Instant::now() + PLANE_BUDGET;
         let mut src = match CurlSource::open_reserved_checked(&url, 0, reservation, Some(until), &mut nj_base::checkpoint::NoCheckpoint) {
             Ok(src) => src,

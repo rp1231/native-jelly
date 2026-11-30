@@ -1526,6 +1526,11 @@ check-python: check-localization
 	@# real tree against ci/module-cycle-baseline.json (~1.5 s); its self-test uses a synthetic crate.
 	python3 ci/test_module_cycle.py
 	python3 ci/check-module-cycle.py
+	@# The origin-render gate: a request URL is rendered by `Origin::url_for` (or `target_for`), never
+	@# as `base()` followed by a path, which would drop a mounted server's mount (AIOStreams at
+	@# `/jellyfin`). ci/allow/origin-render.txt only shrinks. Milliseconds, no cargo.
+	python3 ci/check-origin-render.py --selftest
+	python3 ci/check-origin-render.py
 	@# The crash tracer's PURE half (src/crashfmt.h), compiled and RUN with the host compiler.
 	@# The tracer runs in signal context on ARM and can only be graded on a television — but the
 	@# part of it that has ever been wrong is the parsing, and a `bin:` line naming the wrong

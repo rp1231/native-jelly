@@ -188,7 +188,7 @@ fn a_stored_tier_round_trips_and_unknown_tiers_degrade_to_unknown() {
 /// unreachable. A server at the host root, and every file written before mounts, read as before.
 #[test]
 fn a_stored_server_keeps_its_mount_path() {
-    let mounted = Origin::parse("https://aio.example.com:443").unwrap().with_base_path("/jellyfin");
+    let mounted = Origin::parse("https://aio.example.com:443").unwrap().with_mount("/jellyfin");
     let server = ServerRef {
         address: "aio.example.com".into(),
         port: 443,
@@ -202,10 +202,10 @@ fn a_stored_server_keeps_its_mount_path() {
     assert_eq!(back.origin().base(), "https://aio.example.com:443", "base() stays path-free");
 
     let source = SourceRef { origin_url: mounted.url(), ..Default::default() };
-    assert_eq!(source.origin().map(|o| o.base_path().to_owned()), Some("/jellyfin".into()));
+    assert_eq!(source.origin().map(|o| o.mount().to_owned()), Some("/jellyfin".into()));
 
     let root = ServerRef { origin_url: "http://10.0.0.2:8096".into(), ..Default::default() };
-    assert_eq!(root.origin().base_path(), "", "a root server carries no mount");
+    assert_eq!(root.origin().mount(), "", "a root server carries no mount");
 }
 
 /// A missing quality field is an OLD install, not an invitation to adopt a new default. The

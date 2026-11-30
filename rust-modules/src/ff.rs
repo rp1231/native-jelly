@@ -4384,7 +4384,7 @@ fn hls_open_source(
     }
     let origin = &resource.origin;
     if origin.is_tls() {
-        let url = format!("{}{}", origin.base(), request_path);
+        let url = origin.url_for(request_path);
         // libcurl follows any redirect itself (`curlio`), and does not report where it landed;
         // the requested resource is the only base this path knows.
         let (src, size) = hls_open_curl(&url, aq, net, deadline, checkpoint)?;
@@ -9194,9 +9194,9 @@ pub(crate) fn demux(
     // spans unbounded wall clock, so "six windows" was not a duration at all. One `Instant` for the
     // whole progressive session, read absolutely, for the reason `advance_to` documents.
     let mut original_since = std::time::Instant::now();
-    // `base()` re-brackets a v6 host, which is what a URL needs; the plaintext arm hands the
+    // `url_for` re-brackets a v6 host, which is what a URL needs; the plaintext arm hands the
     // `Origin` itself to `open_plain_progressive`, which dials its BARE `host()`.
-    let url = format!("{}{}", origin.base(), path); // delivery identity; may carry a token, never logged
+    let url = origin.url_for(path); // delivery identity; may carry a token, never logged
 
     // PANIC BARRIER around the whole producer body. Not about the unwind itself — this thread is
     // started by `task::spawn`, so std already catches a panic at the thread boundary and turns it
