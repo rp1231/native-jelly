@@ -140,7 +140,17 @@ mod tests {
         assert_eq!(intern(""), 0);
         assert_eq!(rating_key(""), "");
         assert_eq!(intern("not-a-guid"), 0);
-        assert_eq!(intern("0000000000000000000000000000000a"), 1, "zero prefix still a key");
+        // A zero-prefix GUID is NOT the app's absent: it still mints a real, round-tripping key.
+        // The key is the prefix maxed to 1 on a fresh table, but slot 1 is the collision floor
+        // (`.max(1)` plus every `hashed_key` probe), so another test interning into it first would
+        // push this GUID to a probed key — the table is process-global across the whole test
+        // binary. Assert the order-independent contract (nonzero + round-trips), not the exact 1.
+        let zero_prefix = intern("0000000000000000000000000000000a");
+        assert!(zero_prefix > 0, "a zero-prefix GUID is a real key, never the app's absent 0");
+        assert_eq!(
+            guid_of(zero_prefix).as_deref(), Some("0000000000000000000000000000000a"),
+            "and it resolves back to itself",
+        );
     }
 
     /// AIOStreams' packed ids (`a1` · kind|idtype · media · 48-bit number · season · episode) share
