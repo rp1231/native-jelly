@@ -5949,6 +5949,10 @@ impl PersonOwnerGateFixture {
         "libm.txt": 7,
         "mutators.txt": 0,
         "nav.txt": 0,
+        # The origin-render gate (ci/check-origin-render.py): files still rendering a request URL
+        # from `Origin::base()` by hand instead of `url_for`. Every call site was converted when
+        # the gate was added, so it starts empty.
+        "origin-render.txt": 0,
         "sibling-migration.txt": 0,
         "statics-migration.txt": 0,
         "statics.txt": 17,
