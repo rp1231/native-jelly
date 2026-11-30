@@ -875,7 +875,23 @@ impl Jf<'_> {
         let v = pick(src, "Video", None);
         let a = pick(src, "Audio", ask.audio_index);
         let audio_index = ask.audio_index.or(a.map(|s| s.index));
-        let direct = ask.direct_play && src.supports_direct_play;
+        // **A server that converts nothing leaves direct play as the only delivery.** AIOStreams'
+        // sources are remote files it never transcodes (`SupportsTranscoding: false`, no
+        // `TranscodingUrl`), and its stream metadata is often a guess from the file name — audio
+        // tracks with no codec at all — so the local gate can decline direct play for want of
+        // facts, not for a real incompatibility. Asking for a conversion then has no answer, and
+        // the play used to end `NoDeliveryMethod`. Play the file instead: the player probes the
+        // real streams, and converts lossless audio the panel cannot decode itself. Not when the
+        // source needs headers the static stream drops — that is why direct play was withdrawn.
+        let converts = src.transcoding_url.as_deref().is_some_and(|u| !u.is_empty());
+        let only_direct = !ask.direct_play && src.supports_direct_play && !converts && dropped.is_empty();
+        if only_direct {
+            nj_base::eventlog::log(&format!(
+                "jf: source {} offers no conversion; playing it directly",
+                ids::normalize(&src.id),
+            ));
+        }
+        let direct = (ask.direct_play || only_direct) && src.supports_direct_play;
         let mut reasons = Vec::new();
         let (method, path, video, audio) = if direct {
             let path = with_play_session(&direct_path(&guid, src), &play_session_id);
