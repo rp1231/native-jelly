@@ -7772,7 +7772,9 @@ pub(crate) fn open_recovery_reload_failed(ps: &mut PlaybackSession) {
     ps.open_recovery.on_conversion_failed();
 }
 
-/// **The recovery's rung: rebuild this request's route with `audio` converted.** The attempt's
+/// **The recovery's rung: rebuild this request's route with `audio` converted** — on the television
+/// when the route is a direct play the bundled converter can take (the route and its URL stay as
+/// they are; the caller reloads it at the position), else by the server as follows. The attempt's
 /// capability snapshot is narrowed first (`Caps::without_audio`: the boot snapshot and the stored
 /// rows are untouched), so the DeviceProfile the server answers no longer offers that audio
 /// natively, and the conversion is planned from the same value every later gate of the request
@@ -7788,7 +7790,23 @@ pub(crate) fn convert_refused_audio(
     offset_secs: i64,
 ) -> Option<String> {
     let narrowed = attempt_caps(ps).without_audio(&audio.codec, audio.channels);
+    // **On the television, when the route is a direct play the converter can take.** Audio a set
+    // refuses but the bundled converter decodes (DTS on a set without the decoder) is converted
+    // here, as TrueHD and FLAC always are: the file stays a direct play, its video untouched and
+    // its seeks in place. Asking the server instead turned the play into a conversion it never
+    // was on a server that converts nothing (AIOStreams answers with the same direct play), so
+    // every later seek restarted a "conversion" that was the file from its first byte. The
+    // landing is the audio alone — the converter's — which is what earns this refusal its proof.
+    let on_television = !is_transcoding(ps) && narrowed.converts_refused_audio(&audio.codec);
     ps.attempt_caps = Some(std::sync::Arc::new(narrowed));
+    if on_television {
+        crate::player::log(&format!(
+            "audio recovery: converting {} ({} ch) on the television at {offset_secs}s; the direct play stays direct",
+            audio.codec, audio.channels,
+        ));
+        ps.open_recovery.on_landed(super::open_recovery::Lanes { video_copied: true, audio_copied: false });
+        return Some(url(ps));
+    }
     let contract = crate::catalog::EncodeContract {
         remux: false,
         delivery: crate::catalog::TranscodeDelivery::ProgressiveMkv,

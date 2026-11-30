@@ -746,10 +746,14 @@ fn reload_refused_audio(
     pa: &mut super::adapter::PlayerAdapter,
     offset_ns: i64,
 ) {
-    let started = settle_reload(
-        super::engine::reload_transcode(ps, pa, offset_ns),
-        "conversion after a native refusal",
-    );
+    // A conversion on the television keeps the direct play, so its reload lands AT the position
+    // (the demuxer seeks there); only the server's conversion is a stream that starts there.
+    let outcome = if crate::route::is_transcoding(ps) {
+        super::engine::reload_transcode(ps, pa, offset_ns)
+    } else {
+        super::engine::reload_at(ps, pa, offset_ns)
+    };
+    let started = settle_reload(outcome, "conversion after a native refusal");
     if !started {
         crate::route::open_recovery_reload_failed(ps);
     }
