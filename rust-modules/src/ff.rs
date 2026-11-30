@@ -44,6 +44,15 @@ pub(crate) fn set_feed_audio(on: bool) {
     FEED_AUDIO.store(on, Ordering::Relaxed);
 }
 
+/// This Load converts audio the pipeline could name natively, because the attempt withdrew that
+/// declaration (`devcaps::Caps::converts_refused_audio`; DTS on a set that refused it). Set by
+/// `player::engine::start_bufferfeed` for every Load, before the demuxer opens, exactly as
+/// [`FEED_AUDIO`] is; read by `audio_convert::wants_conversion`.
+static CONVERT_REFUSED_AUDIO: AtomicBool = AtomicBool::new(false);
+pub(crate) fn set_convert_refused_audio(on: bool) {
+    CONVERT_REFUSED_AUDIO.store(on, Ordering::Relaxed);
+}
+
 // ---- opaque handles (pointer-only, never dereferenced) ----
 pub enum AVClass {}
 pub enum AVInputFormat {}

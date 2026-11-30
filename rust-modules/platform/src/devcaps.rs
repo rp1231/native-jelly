@@ -68,6 +68,13 @@ pub const DP_AUDIO_CODECS: &str = "aac,ac3,eac3,dts";
 pub const CONVERTED_AUDIO_CODECS: &str =
     "truehd,mlp,flac,alac,vorbis,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_bluray,pcm_dvd";
 
+/// Audio the pipeline decodes natively on most sets, which the bundled converter takes over only
+/// once THIS attempt has withdrawn that native declaration ([`Caps::converts_refused_audio`]) —
+/// a set whose pipeline refused it (webOS 11's `Resource Allocation Error` 601 for DTS), on a
+/// server that converts nothing and so leaves no other way to play the track. Never converted
+/// before a refusal: a set that decodes it keeps doing so.
+pub const REFUSED_CONVERTED_AUDIO_CODECS: &str = "dts";
+
 /// The widest source the converter takes: 7.1, folded into AC-3's 5.1.
 pub const CONVERTED_AUDIO_MAX_CHANNELS: u32 = 8;
 
@@ -296,6 +303,21 @@ impl Caps {
             && self.audio_has("ac3")
             && CONVERTED_AUDIO_CODECS.split(',').any(|c| c == id)
             && self.native_audio_limits.get(id.as_ref()) != Some(&0)
+    }
+
+    /// Is `codec` audio at `channels` converted to AC-3 on this attempt because its NATIVE
+    /// declaration was withdrawn? Only [`REFUSED_CONVERTED_AUDIO_CODECS`], only once a refusal has
+    /// narrowed it (`native_audio_limits`, set by [`Caps::without_audio`] for the open recovery or
+    /// by a stored [`Refusal`] for this firmware) below this track's width — an unknown width
+    /// (0) counts as below, since the refusal is the only fact there is. Before any refusal this
+    /// is `false` and the set's own decoder is declared.
+    pub fn converts_refused_audio(&self, codec: &str, channels: i64) -> bool {
+        let id = audio_codec_id(codec);
+        self.audio_converter
+            && self.audio_has("ac3")
+            && REFUSED_CONVERTED_AUDIO_CODECS.split(',').any(|c| c == id)
+            && self.native_audio_limits.get(id.as_ref())
+                .is_some_and(|&max| max == 0 || channels <= 0 || channels > i64::from(max))
     }
 
     /// The converter's width bound, under any narrower refusal. An unknown width (0) is the

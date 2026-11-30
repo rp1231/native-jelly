@@ -1054,7 +1054,16 @@ fn audio_payload_codec(codec: &str) -> Option<(&'static str, u8)> {
 /// The Load's audio declaration for a streamed track: the pipeline's own name for audio it decodes
 /// ([`audio_payload_codec`]), else AC-3 when this attempt converts the track on the television
 /// (`ff_audio_convert.rs`; `converted` is then true), else `None` — a codec the Load cannot name.
-fn load_audio_codec(codec: &str, caps: &nj_platform::devcaps::Caps) -> Option<(&'static str, u8, bool)> {
+///
+/// A codec the pipeline would name natively is converted too once this attempt has WITHDRAWN that
+/// native declaration at the track's `channels` (`Caps::converts_refused_audio`): DTS on a set
+/// whose pipeline refused it (`type=18 num=601`), when the server converts nothing and the open
+/// recovery's re-negotiation hands back the same direct play. Declaring `DTS` again there only
+/// repeats the refusal.
+fn load_audio_codec(codec: &str, channels: i64, caps: &nj_platform::devcaps::Caps) -> Option<(&'static str, u8, bool)> {
+    if caps.converts_refused_audio(codec, channels) {
+        return Some(("AC3", 1, true));
+    }
     match audio_payload_codec(codec) {
         Some((name, diagnostic)) => Some((name, diagnostic, false)),
         None if caps.converts_audio(codec) => Some(("AC3", 1, true)),
@@ -1645,6 +1654,9 @@ fn start_bufferfeed_inner(
     // whether the audio ES (E-AC3/Atmos) is what stalls the sink on 4K HEVC.
     let no_audio = nj_base::devtrig::flag("noaudio");
     crate::ff::set_feed_audio(!no_audio);
+    // Every Load says afresh whether it converts natively named audio; only the streamed arm
+    // below, having declared AC-3 for it, turns it on.
+    crate::ff::set_convert_refused_audio(false);
     let stream_payload;
     // Every arm below assigns this — the static payloads through `static_envelope`, the streamed
     // one through `sink_envelope_now` — so a new arm that forgets it fails to compile.
@@ -1695,7 +1707,8 @@ fn start_bufferfeed_inner(
             // wrong string leaves the audio ES unconfigured, and with audioSync the video
             // sink slaves to the dead audio clock and stalls (verified: video-only plays).
             let codec = crate::route::stream_acodec(ps);
-            let Some((ac, diagnostic, converted)) = load_audio_codec(&codec, &crate::route::attempt_caps(ps)) else {
+            let Some((ac, diagnostic, converted)) =
+                load_audio_codec(&codec, crate::route::stream_achannels(ps), &crate::route::attempt_caps(ps)) else {
                 log(&format!("start_bufferfeed: unsupported audio codec {codec:?}; refusing incorrect Load declaration"));
                 SHARED.demux_failed.store(true, Ordering::Release);
                 return Err(crate::route::RouteStartResult::StartFailed);
@@ -1718,6 +1731,9 @@ fn start_bufferfeed_inner(
             if converted {
                 log(&format!("start_bufferfeed: {codec} audio is converted to AC3 on the television"));
             }
+            // The demuxer converts what the Load declared converted, including natively named
+            // audio this attempt withdrew (`load_audio_codec`); its own list covers the rest.
+            crate::ff::set_convert_refused_audio(converted);
             dts_iec = ac == "DTS" && receiver_ready(&caps, "DTS");
             // Lossless audio: DTS-HD over the DD+ carrier (es_carrier) replaces the PCM core carrier;
             // `pump` falls back to the core if LG's DD+ route turns out not to be in pass-through.
@@ -6062,11 +6078,27 @@ mod sink_envelope_tests {
     #[test]
     fn converted_audio_is_declared_as_ac3_only_with_the_converter() {
         let on = nj_platform::devcaps::Caps { audio_converter: true, ..nj_platform::devcaps::Caps::assumed() };
-        assert_eq!(load_audio_codec("truehd", &on), Some(("AC3", 1, true)));
-        assert_eq!(load_audio_codec("pcm_s24le", &on), Some(("AC3", 1, true)));
-        assert_eq!(load_audio_codec("eac3", &on), Some(("AC3 PLUS", 2, false)), "native audio is never converted");
-        assert_eq!(load_audio_codec("truehd", &nj_platform::devcaps::Caps::assumed()), None);
-        assert_eq!(load_audio_codec("unknown", &on), None);
+        assert_eq!(load_audio_codec("truehd", 8, &on), Some(("AC3", 1, true)));
+        assert_eq!(load_audio_codec("pcm_s24le", 2, &on), Some(("AC3", 1, true)));
+        assert_eq!(load_audio_codec("eac3", 6, &on), Some(("AC3 PLUS", 2, false)), "native audio is never converted");
+        assert_eq!(load_audio_codec("truehd", 8, &nj_platform::devcaps::Caps::assumed()), None);
+        assert_eq!(load_audio_codec("unknown", 2, &on), None);
+    }
+
+    /// DTS is declared natively until THIS attempt withdraws it — the open recovery's
+    /// `Caps::without_audio` after the pipeline refused the `DTS` Load (`num=601`). From then on a
+    /// track wider than what remains is converted to AC-3 on the television, which is the only way
+    /// to play it from a server that converts nothing; an unknown width counts as too wide.
+    #[test]
+    fn dts_is_converted_once_this_attempt_withdrew_it() {
+        let on = nj_platform::devcaps::Caps { audio_converter: true, ..nj_platform::devcaps::Caps::assumed() };
+        let native = load_audio_codec("dca", 6, &on).map(|(name, _, converted)| (name, converted));
+        assert_ne!(native, Some(("AC3", true)), "before any refusal DTS is never converted");
+        let refused = on.without_audio("dts", 6);
+        assert_eq!(load_audio_codec("dca", 6, &refused), Some(("AC3", 1, true)));
+        assert_eq!(load_audio_codec("dts", 0, &refused), Some(("AC3", 1, true)), "an unknown width");
+        let off = nj_platform::devcaps::Caps { audio_converter: false, ..refused.clone() };
+        assert_ne!(load_audio_codec("dca", 6, &off).map(|(_, _, c)| c), Some(true), "never without the converter");
     }
 
     #[test]

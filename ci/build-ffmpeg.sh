@@ -149,7 +149,10 @@ fi
 #   bsf        AVCC -> Annex-B for mp4-family video, which the Starfish pipeline requires.
 #   decoders   subtitles, and the lossless/raw AUDIO formats the TV's decoder refuses (TrueHD,
 #              FLAC, ALAC, Vorbis, LPCM). Video, and audio the pipeline takes as it is, are decoded
-#              by the TV's hardware via Starfish; FFmpeg here never touches a video frame.
+#              by the TV's hardware via Starfish; FFmpeg here never touches a video frame. Plus dca
+#              (DTS): most sets decode it natively, but one whose pipeline refuses it (webOS 11,
+#              `Resource Allocation Error` 601) has it converted here once a server that converts
+#              nothing (AIOStreams) leaves no other way to play it (`devcaps::REFUSED_CONVERTED_AUDIO_CODECS`).
 #   encoder    ac3: those refused audio formats are re-encoded to AC3 on the television
 #              (`ff_audio_convert.rs`), so a TrueHD remux direct-plays instead of making the server
 #              convert its audio. Shipped in RELEASE too. Measured on the webOS 6.5.3 set
@@ -204,7 +207,7 @@ set -- "$@" \
   --enable-parser=h264,hevc,aac,ac3,dvdsub,dvbsub,mlp,flac \
   --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,extract_extradata \
   --enable-decoder=pgssub,dvdsub,dvbsub,ass,srt,subrip,text,mov_text,webvtt \
-  --enable-decoder=truehd,mlp,flac,alac,vorbis,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_bluray,pcm_dvd \
+  --enable-decoder=truehd,mlp,flac,alac,vorbis,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_bluray,pcm_dvd,dca \
   --enable-encoder=ac3 \
   --enable-protocol=file
 

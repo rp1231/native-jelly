@@ -291,10 +291,14 @@ pub(super) fn ac3_bitrate(channels: usize) -> i64 {
 }
 
 /// Should the demuxer convert the selected track? `declared` is the codec the route carries, which
-/// the Load declared as AC-3 (`player::engine::load_audio_codec`).
+/// the Load declared as AC-3 (`player::engine::load_audio_codec`): always for audio the television
+/// cannot decode, and for natively named audio (DTS) only when this Load withdrew its native
+/// declaration ([`super::set_convert_refused_audio`]).
 pub(super) fn wants_conversion(declared: &str) -> bool {
     let id = nj_platform::devcaps::audio_codec_id(declared);
     nj_platform::devcaps::CONVERTED_AUDIO_CODECS.split(',').any(|c| c == id)
+        || (CONVERT_REFUSED_AUDIO.load(Ordering::Relaxed)
+            && nj_platform::devcaps::REFUSED_CONVERTED_AUDIO_CODECS.split(',').any(|c| c == id))
 }
 
 #[inline]
