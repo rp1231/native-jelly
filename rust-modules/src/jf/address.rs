@@ -7,7 +7,9 @@
 //! LAN address is usually the bare server, a domain name usually sits behind https.
 use crate::catalog::{Origin, Scheme};
 
-/// The origins `input` may name, best guess first. Empty when it cannot be an address at all.
+/// The origins `input` may name, best guess first. Empty when it cannot be an address at all. A
+/// path the input carries (`https://host/jellyfin`) rides along on every candidate as its
+/// [`Origin::base_path`], for a Jellyfin API mounted under a subpath rather than at the host root.
 pub fn candidates(input: &str) -> Vec<Origin> {
     let s = input.trim();
     let (scheme, rest) = match s.split_once("://") {
@@ -24,6 +26,13 @@ pub fn candidates(input: &str) -> Vec<Origin> {
     if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
         return Vec::new();
     }
+    // The mount path a typed URL carries (`https://host/jellyfin`): every candidate shares it, and
+    // `with_base_path` normalizes it (a bare `/` or none means the host root). A `?`/`#` with no
+    // `/` is not a path. See `Origin::base_path`.
+    let base_path = match rest.find(['/', '?', '#']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => rest[i..].split(['?', '#']).next().unwrap_or(""),
+        _ => "",
+    };
     let plain = |p: i32| (false, p);
     let tls = |p: i32| (true, p);
     let tries: Vec<(bool, i32)> = match (scheme, port) {
@@ -39,6 +48,7 @@ pub fn candidates(input: &str) -> Vec<Origin> {
         .into_iter()
         .map(|(tls, port)| {
             Origin::new(if tls { Scheme::Https } else { Scheme::Http }, host, port)
+                .with_base_path(base_path)
         })
         .collect()
 }
@@ -86,6 +96,22 @@ mod tests {
     fn a_whole_url_is_taken_at_its_word() {
         assert_eq!(bases("http://10.0.0.2:8096"), ["http://10.0.0.2:8096"]);
         assert_eq!(bases("  HTTPS://jf.example.com:8443/web/index.html "), ["https://jf.example.com:8443"]);
+    }
+
+    #[test]
+    fn a_mount_path_rides_along_on_every_candidate() {
+        // AIOStreams serves its Jellyfin API under `/jellyfin`; the base() stays path-free, the
+        // prefix rides on base_path(), and a trailing slash or none both normalize.
+        let c = candidates("https://aio.example.com/jellyfin");
+        assert_eq!(c.iter().map(Origin::base).collect::<Vec<_>>(),
+            ["https://aio.example.com:443", "https://aio.example.com:8920"]);
+        assert!(c.iter().all(|o| o.base_path() == "/jellyfin"), "every candidate carries the prefix");
+
+        assert_eq!(candidates("http://10.0.0.2:8096/jellyfin/")[0].base_path(), "/jellyfin");
+        assert_eq!(candidates("http://10.0.0.2:8096/jellyfin?x=1")[0].base_path(), "/jellyfin");
+        // No path, a bare slash, or a query-only tail all mean the host root.
+        assert_eq!(candidates("http://10.0.0.2:8096")[0].base_path(), "");
+        assert_eq!(candidates("http://10.0.0.2:8096/")[0].base_path(), "");
     }
 
     #[test]

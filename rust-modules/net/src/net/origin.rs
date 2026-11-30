@@ -125,8 +125,17 @@ pub fn dial_port(p: i64) -> Option<i32> {
     (1..=65535).contains(&p).then_some(p as i32)
 }
 
-/// **One server's address, completely.** Scheme, host and port — no path, no query, no trailing
-/// slash. See the module doc for the bracket invariant on [`Origin::host`] vs [`Origin::authority`].
+/// **One server's address, completely.** Scheme, host and port — plus an optional [`base_path`]
+/// for a server that does not sit at the host root (a Jellyfin API mounted under a subpath, e.g.
+/// AIOStreams at `/jellyfin`). [`base`] stays scheme + host + port with no path, query or trailing
+/// slash — it is the dial authority, the TLS name source and the persisted/identity form — while
+/// [`base_path`] is prepended to a request's root-relative path at the one spot each plane turns a
+/// `(origin, path)` pair into a dialable URL. An origin at the host root carries `""` and behaves
+/// exactly as before. See the module doc for the bracket invariant on [`Origin::host`] vs
+/// [`Origin::authority`].
+///
+/// [`base`]: Origin::base
+/// [`base_path`]: Origin::base_path
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
     scheme: Scheme,
@@ -141,6 +150,14 @@ pub struct Origin {
     /// total by design and gated by `Session::can_go_local` instead (its doc says why). The
     /// narrowing lives in [`dial_port`] and at the gates, not in this field.
     port: i32,
+    /// **The path prefix every request to this server is mounted under**, or `""` for a server at
+    /// the host root. Normalized to a leading `/` and no trailing `/` (so `""` and `"/"` both mean
+    /// root). It is NOT part of [`Origin::base`] — a server is still identified, dialled and cached
+    /// by base — only of the dialable URL, so two servers at the same authority but different mount
+    /// paths are still distinct origins (it is part of equality). Carried by [`Origin::parse`] and
+    /// set explicitly with [`Origin::with_base_path`]; the `(host, port)` constructors leave it
+    /// empty.
+    base_path: String,
 }
 
 impl Origin {
@@ -153,6 +170,7 @@ impl Origin {
             scheme,
             host: unbracket(host).to_owned(),
             port,
+            base_path: String::new(),
         }
     }
 
@@ -240,6 +258,24 @@ impl Origin {
         format!("{}://{}", self.scheme.as_str(), self.authority())
     }
 
+    /// **The mount path prefixed to a request's root-relative path**, `""` for a server at the host
+    /// root. Always either empty or a leading-`/`, no-trailing-`/` string (see the field). Callers
+    /// that turn a `(origin, path)` pair into a dialable URL write `base() + base_path() + path`;
+    /// everything that identifies, dials or caches a server keeps using [`base`](Origin::base)
+    /// alone, which never carries it.
+    pub fn base_path(&self) -> &str {
+        &self.base_path
+    }
+
+    /// **Return this origin carrying `base_path` as its mount prefix.** Normalizes to the field's
+    /// invariant: trailing slashes dropped, a bare `/` (or empty) becoming `""`, and a missing
+    /// leading slash added. The entry point for re-attaching a prefix to an origin parsed back from
+    /// its path-free [`base`](Origin::base) (the persisted server string).
+    pub fn with_base_path(mut self, base_path: &str) -> Origin {
+        self.base_path = normalize_base_path(base_path);
+        self
+    }
+
     /// **How an origin is written in the EVENT LOG** — the authority alone for a plaintext origin,
     /// the whole base URL for anything else.
     ///
@@ -262,6 +298,18 @@ impl Origin {
         } else {
             self.base()
         }
+    }
+}
+
+/// Normalize a mount path to the [`Origin::base_path`] invariant: a single leading `/` and no
+/// trailing `/`, with a bare `/` or an empty string collapsing to `""` (the host root). Edge
+/// slashes only — an internal `//` is left as the caller wrote it.
+fn normalize_base_path(p: &str) -> String {
+    let core = p.trim_matches('/');
+    if core.is_empty() {
+        String::new()
+    } else {
+        format!("/{core}")
     }
 }
 
@@ -533,6 +581,41 @@ fn is_v6_literal(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mount path rides as `base_path` without touching `base()`: the dial authority, the TLS
+    /// name and the persisted/identity form stay path-free, while a `(origin, path)` pair renders
+    /// with the prefix. Two origins differing only in the prefix are distinct.
+    #[test]
+    fn a_base_path_is_carried_without_disturbing_base() {
+        let root = Origin::parse("https://aio.example.com:443").unwrap();
+        assert_eq!(root.base_path(), "", "an origin with no prefix carries none");
+
+        let mounted = root.clone().with_base_path("/jellyfin");
+        // base() — the dial authority, cert name, cache key and persisted form — is unchanged.
+        assert_eq!(mounted.base(), "https://aio.example.com:443");
+        assert_eq!(mounted.host(), root.host());
+        assert_eq!(mounted.base_path(), "/jellyfin");
+        // The rendered request target is base() + base_path() + path.
+        assert_eq!(
+            format!("{}{}{}", mounted.base(), mounted.base_path(), "/System/Info/Public"),
+            "https://aio.example.com:443/jellyfin/System/Info/Public"
+        );
+        // Same authority, different mount = different origin.
+        assert_ne!(mounted, root);
+    }
+
+    /// `with_base_path` normalizes to one leading slash and no trailing one; a bare `/` or empty
+    /// string is the host root. This is what lets `Stored::origin` re-attach a stored prefix.
+    #[test]
+    fn with_base_path_normalizes_to_the_field_invariant() {
+        let o = || Origin::http("10.0.0.2", 8096);
+        assert_eq!(o().with_base_path("/jellyfin").base_path(), "/jellyfin");
+        assert_eq!(o().with_base_path("jellyfin").base_path(), "/jellyfin");
+        assert_eq!(o().with_base_path("/jellyfin/").base_path(), "/jellyfin");
+        assert_eq!(o().with_base_path("/a/b/").base_path(), "/a/b");
+        assert_eq!(o().with_base_path("/").base_path(), "");
+        assert_eq!(o().with_base_path("").base_path(), "");
+    }
 
     /// `parse_connection` falls back to the connection's advertised port for a portless custom URL,
     /// keeps a port the URL DID write, and still refuses a written-but-garbage one. This is the

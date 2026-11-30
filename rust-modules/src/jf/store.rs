@@ -56,6 +56,11 @@ pub struct Stored {
     pub version: u32,
     /// `Origin::base()` of the server — scheme, host and port, never a path.
     pub server: String,
+    /// The server's mount path ([`Origin::base_path`]), `""` for one at the host root. Kept beside
+    /// the path-free `server` so a Jellyfin API under a subpath (AIOStreams at `/jellyfin`) is
+    /// reached again after a restart. A record written before this field read it as root.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_path: String,
     pub token: String,
     pub user_id: String,
     #[serde(default)]
@@ -90,6 +95,7 @@ impl Stored {
         Self {
             version: VERSION,
             server: origin.base(),
+            base_path: origin.base_path().to_owned(),
             token: s.token.clone(),
             user_id: s.user_id.clone(),
             user_name: s.user_name.clone(),
@@ -108,7 +114,7 @@ impl Stored {
     }
 
     pub fn origin(&self) -> Option<Origin> {
-        Origin::parse(&self.server)
+        Origin::parse(&self.server).map(|o| o.with_base_path(&self.base_path))
     }
 
     pub fn seat(&self) -> Seat {
@@ -143,6 +149,9 @@ impl Stored {
 pub struct RecentServer {
     /// `Origin::base()` of the server.
     pub server: String,
+    /// The server's mount path ([`Origin::base_path`]), `""` at the host root — see [`Stored::base_path`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_path: String,
     #[serde(default)]
     pub server_id: String,
     #[serde(default)]
@@ -151,11 +160,16 @@ pub struct RecentServer {
 
 impl RecentServer {
     fn of(s: &Stored) -> Self {
-        Self { server: s.server.clone(), server_id: s.server_id.clone(), server_name: s.server_name.clone() }
+        Self {
+            server: s.server.clone(),
+            base_path: s.base_path.clone(),
+            server_id: s.server_id.clone(),
+            server_name: s.server_name.clone(),
+        }
     }
 
     pub fn origin(&self) -> Option<Origin> {
-        Origin::parse(&self.server)
+        Origin::parse(&self.server).map(|o| o.with_base_path(&self.base_path))
     }
 }
 
@@ -788,7 +802,24 @@ mod tests {
         let back = Roster::from_value(&value).unwrap();
         assert!(back.users.is_empty() && back.current().is_none());
         assert_eq!(back.recent, Some(RecentServer {
-            server: "http://10.0.0.2:8096".into(), server_id: "AB-CD".into(), server_name: "Home".into() }));
+            server: "http://10.0.0.2:8096".into(), server_id: "AB-CD".into(), server_name: "Home".into(),
+            ..Default::default() }));
+    }
+
+    /// A server mounted under a subpath (AIOStreams' Jellyfin API at `/jellyfin`) keeps its prefix
+    /// across a store round-trip: `server` stays the path-free base, `base_path` holds the mount,
+    /// and `origin()` re-attaches it. A record written before the field reads as the host root.
+    #[test]
+    fn a_mount_path_survives_a_store_round_trip() {
+        let origin = Origin::parse("https://aio.example.com:443").unwrap().with_base_path("/jellyfin");
+        let s = Stored::new(&origin, &signed_in());
+        assert_eq!(s.server, "https://aio.example.com:443", "the server string stays path-free");
+        assert_eq!(s.base_path, "/jellyfin");
+        let back = s.origin().unwrap();
+        assert_eq!(back.base(), "https://aio.example.com:443");
+        assert_eq!(back.base_path(), "/jellyfin");
+        let legacy = Stored { base_path: String::new(), ..s.clone() };
+        assert_eq!(legacy.origin().unwrap().base_path(), "", "an older record is the host root");
     }
 
     /// The answers about unencrypted connections are kept per (server, address), outlive every
