@@ -1,0 +1,49 @@
+# Build a debug `.ipk` on demand, for a fork with no secrets.
+#
+# `build-package.yml` is the real release/nightly pipeline and REQUIRES the maintainer's telemetry
+# variables and the `SENTRY_AUTH_TOKEN` secret — it fails without them, so it cannot run on a fork.
+# This job is the documented *developer* build instead (`docs/building.md`: `make` + `make ipk`,
+# FLAVOR=debug, no RELEASE/SYMBOLS/telemetry), which needs no secrets and installs beside a stable
+# build as `com.sostk.nativejelly.debug`. Run it from the Actions tab (Run workflow) on any branch;
+# the `.ipk` lands as a run artifact to download and side-load. For the lint + unit-test gates and
+# the ARM cross-build, open a pull request instead — that runs `ci.yml`.
+name: build ipk (debug)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build debug .ipk
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install pinned nightly Rust
+        # The same toolchain the release pipeline pins; `-Z build-std` needs `rust-src`.
+        run: rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rust-src
+        env:
+          RUST_NIGHTLY: ${{ vars.RUST_NIGHTLY || 'nightly-2026-07-02' }}
+
+      - id: ndk
+        uses: ./.github/actions/webos-ndk
+
+      - name: Build + package (FLAVOR=debug)
+        env:
+          WEBOS_SDK: ${{ steps.ndk.outputs.sdk-dir }}
+          RUST_NIGHTLY: ${{ vars.RUST_NIGHTLY || 'nightly-2026-07-02' }}
+          FLAVOR: debug
+        run: |
+          make -j"$(nproc)"
+          make ipk
+
+      - name: Upload the .ipk
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nativejelly-debug-ipk
+          path: pkg/*.ipk
+          if-no-files-found: error
