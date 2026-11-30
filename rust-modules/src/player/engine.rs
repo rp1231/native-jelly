@@ -1056,12 +1056,11 @@ fn audio_payload_codec(codec: &str) -> Option<(&'static str, u8)> {
 /// (`ff_audio_convert.rs`; `converted` is then true), else `None` — a codec the Load cannot name.
 ///
 /// A codec the pipeline would name natively is converted too once this attempt has WITHDRAWN that
-/// native declaration at the track's `channels` (`Caps::converts_refused_audio`): DTS on a set
-/// whose pipeline refused it (`type=18 num=601`), when the server converts nothing and the open
-/// recovery's re-negotiation hands back the same direct play. Declaring `DTS` again there only
-/// repeats the refusal.
-fn load_audio_codec(codec: &str, channels: i64, caps: &nj_platform::devcaps::Caps) -> Option<(&'static str, u8, bool)> {
-    if caps.converts_refused_audio(codec, channels) {
+/// native declaration (`Caps::converts_refused_audio`): DTS on a set whose pipeline refused it
+/// (`type=18 num=601`), when the server converts nothing and the open recovery's re-negotiation
+/// hands back the same direct play. Declaring `DTS` again there only repeats the refusal.
+fn load_audio_codec(codec: &str, caps: &nj_platform::devcaps::Caps) -> Option<(&'static str, u8, bool)> {
+    if caps.converts_refused_audio(codec) {
         return Some(("AC3", 1, true));
     }
     match audio_payload_codec(codec) {
@@ -1707,8 +1706,20 @@ fn start_bufferfeed_inner(
             // wrong string leaves the audio ES unconfigured, and with audioSync the video
             // sink slaves to the dead audio clock and stalls (verified: video-only plays).
             let codec = crate::route::stream_acodec(ps);
-            let Some((ac, diagnostic, converted)) =
-                load_audio_codec(&codec, crate::route::stream_achannels(ps), &crate::route::attempt_caps(ps)) else {
+            let attempt = crate::route::attempt_caps(ps);
+            let codec_id = nj_platform::devcaps::audio_codec_id(&codec);
+            if nj_platform::devcaps::REFUSED_CONVERTED_AUDIO_CODECS.split(',').any(|c| c == codec_id) {
+                // The inputs of the native-or-convert decision for audio the pipeline may refuse, so a
+                // play that still declares it natively after a refusal says why.
+                log(&format!(
+                    "start_bufferfeed: {codec} refusal limits={:?} converter={} ac3={} -> convert={}",
+                    attempt.native_audio_limits,
+                    attempt.audio_converter,
+                    attempt.audio_has("ac3"),
+                    attempt.converts_refused_audio(&codec),
+                ));
+            }
+            let Some((ac, diagnostic, converted)) = load_audio_codec(&codec, &attempt) else {
                 log(&format!("start_bufferfeed: unsupported audio codec {codec:?}; refusing incorrect Load declaration"));
                 SHARED.demux_failed.store(true, Ordering::Release);
                 return Err(crate::route::RouteStartResult::StartFailed);
@@ -6078,27 +6089,27 @@ mod sink_envelope_tests {
     #[test]
     fn converted_audio_is_declared_as_ac3_only_with_the_converter() {
         let on = nj_platform::devcaps::Caps { audio_converter: true, ..nj_platform::devcaps::Caps::assumed() };
-        assert_eq!(load_audio_codec("truehd", 8, &on), Some(("AC3", 1, true)));
-        assert_eq!(load_audio_codec("pcm_s24le", 2, &on), Some(("AC3", 1, true)));
-        assert_eq!(load_audio_codec("eac3", 6, &on), Some(("AC3 PLUS", 2, false)), "native audio is never converted");
-        assert_eq!(load_audio_codec("truehd", 8, &nj_platform::devcaps::Caps::assumed()), None);
-        assert_eq!(load_audio_codec("unknown", 2, &on), None);
+        assert_eq!(load_audio_codec("truehd", &on), Some(("AC3", 1, true)));
+        assert_eq!(load_audio_codec("pcm_s24le", &on), Some(("AC3", 1, true)));
+        assert_eq!(load_audio_codec("eac3", &on), Some(("AC3 PLUS", 2, false)), "native audio is never converted");
+        assert_eq!(load_audio_codec("truehd", &nj_platform::devcaps::Caps::assumed()), None);
+        assert_eq!(load_audio_codec("unknown", &on), None);
     }
 
-    /// DTS is declared natively until THIS attempt withdraws it — the open recovery's
-    /// `Caps::without_audio` after the pipeline refused the `DTS` Load (`num=601`). From then on a
-    /// track wider than what remains is converted to AC-3 on the television, which is the only way
-    /// to play it from a server that converts nothing; an unknown width counts as too wide.
+    /// DTS is declared natively until THIS attempt has a refusal of it on record — the open
+    /// recovery's `Caps::without_audio` after the pipeline refused the `DTS` Load (`num=601`), at
+    /// whatever width it left. From then on it is converted to AC-3 on the television, the only way
+    /// to play it from a server that converts nothing.
     #[test]
     fn dts_is_converted_once_this_attempt_withdrew_it() {
         let on = nj_platform::devcaps::Caps { audio_converter: true, ..nj_platform::devcaps::Caps::assumed() };
-        let native = load_audio_codec("dca", 6, &on).map(|(name, _, converted)| (name, converted));
-        assert_ne!(native, Some(("AC3", true)), "before any refusal DTS is never converted");
-        let refused = on.without_audio("dts", 6);
-        assert_eq!(load_audio_codec("dca", 6, &refused), Some(("AC3", 1, true)));
-        assert_eq!(load_audio_codec("dts", 0, &refused), Some(("AC3", 1, true)), "an unknown width");
-        let off = nj_platform::devcaps::Caps { audio_converter: false, ..refused.clone() };
-        assert_ne!(load_audio_codec("dca", 6, &off).map(|(_, _, c)| c), Some(true), "never without the converter");
+        assert_ne!(load_audio_codec("dca", &on).map(|(_, _, c)| c), Some(true), "before any refusal DTS is native");
+        for width in [6, 2] {
+            let refused = on.without_audio("dts", width);
+            assert_eq!(load_audio_codec("dca", &refused), Some(("AC3", 1, true)), "refused at {width} ch");
+        }
+        let off = nj_platform::devcaps::Caps { audio_converter: false, ..on.without_audio("dts", 6) };
+        assert_ne!(load_audio_codec("dca", &off).map(|(_, _, c)| c), Some(true), "never without the converter");
     }
 
     #[test]

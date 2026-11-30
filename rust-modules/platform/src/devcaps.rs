@@ -305,19 +305,20 @@ impl Caps {
             && self.native_audio_limits.get(id.as_ref()) != Some(&0)
     }
 
-    /// Is `codec` audio at `channels` converted to AC-3 on this attempt because its NATIVE
-    /// declaration was withdrawn? Only [`REFUSED_CONVERTED_AUDIO_CODECS`], only once a refusal has
-    /// narrowed it (`native_audio_limits`, set by [`Caps::without_audio`] for the open recovery or
-    /// by a stored [`Refusal`] for this firmware) below this track's width — an unknown width
-    /// (0) counts as below, since the refusal is the only fact there is. Before any refusal this
-    /// is `false` and the set's own decoder is declared.
-    pub fn converts_refused_audio(&self, codec: &str, channels: i64) -> bool {
+    /// Is `codec` audio converted to AC-3 on this attempt because its NATIVE declaration was
+    /// withdrawn? Only [`REFUSED_CONVERTED_AUDIO_CODECS`], and only once a refusal is on record for
+    /// it (`native_audio_limits`, set by [`Caps::without_audio`] for the open recovery or by a
+    /// stored [`Refusal`] for this firmware). Any recorded refusal counts, whatever width it left:
+    /// a set without the decoder refuses every width, and the width the route carries for a server
+    /// that describes its streams from file names is not a fact to gate on (a listed stereo guess
+    /// kept the same refused `DTS` declaration coming back). Before any refusal this is `false` and
+    /// the set's own decoder is declared.
+    pub fn converts_refused_audio(&self, codec: &str) -> bool {
         let id = audio_codec_id(codec);
         self.audio_converter
             && self.audio_has("ac3")
             && REFUSED_CONVERTED_AUDIO_CODECS.split(',').any(|c| c == id)
-            && self.native_audio_limits.get(id.as_ref())
-                .is_some_and(|&max| max == 0 || channels <= 0 || channels > i64::from(max))
+            && self.native_audio_limits.contains_key(id.as_ref())
     }
 
     /// The converter's width bound, under any narrower refusal. An unknown width (0) is the
