@@ -276,6 +276,25 @@ impl Origin {
         self
     }
 
+    /// **The URL this server is reached at, mount included** — [`base`](Origin::base) +
+    /// [`base_path`](Origin::base_path), so `https://host:443/jellyfin` for a mounted server and
+    /// exactly `base()` for one at the host root. The form a stored server address takes
+    /// (`session::ServerRef::origin_url`), and what [`Origin::parse_mounted`] reads back.
+    pub fn url(&self) -> String {
+        format!("{}{}", self.base(), self.base_path)
+    }
+
+    /// [`Origin::parse`], keeping the URL's path as the mount ([`Origin::base_path`]) instead of
+    /// ignoring it — the inverse of [`Origin::url`]. For a reader of a STORED server address, which
+    /// must come back as the server it named; `parse` itself still ignores a path, because most of
+    /// its callers hand it a URL whose path is a request, not a mount. A query or fragment is not
+    /// part of a mount and is dropped.
+    pub fn parse_mounted(url: &str) -> Option<Origin> {
+        let path = Parts::of(url).path;
+        let mount = path.split(['?', '#']).next().unwrap_or("");
+        Origin::parse(url).map(|o| o.with_base_path(mount))
+    }
+
     /// **How an origin is written in the EVENT LOG** — the authority alone for a plaintext origin,
     /// the whole base URL for anything else.
     ///
@@ -602,6 +621,24 @@ mod tests {
         );
         // Same authority, different mount = different origin.
         assert_ne!(mounted, root);
+    }
+
+    /// `url()` and `parse_mounted()` are inverses: a stored server address keeps its mount, while
+    /// `parse` still ignores a path (most callers pass a request URL, not a mount).
+    #[test]
+    fn a_mounted_url_round_trips_and_parse_still_ignores_paths() {
+        let mounted = Origin::parse("https://aio.example.com:443").unwrap().with_base_path("/jellyfin");
+        assert_eq!(mounted.url(), "https://aio.example.com:443/jellyfin");
+        assert_eq!(Origin::parse_mounted(&mounted.url()), Some(mounted.clone()));
+        assert_eq!(
+            Origin::parse_mounted("https://aio.example.com:443/jellyfin/?x=1#f").unwrap().base_path(),
+            "/jellyfin",
+            "a query or fragment is not part of a mount"
+        );
+        let root = Origin::http("10.0.0.2", 8096);
+        assert_eq!(root.url(), root.base(), "a root server's url is its base");
+        assert_eq!(Origin::parse_mounted(&root.url()), Some(root));
+        assert_eq!(Origin::parse("https://aio.example.com:443/jellyfin").unwrap().base_path(), "");
     }
 
     /// `with_base_path` normalizes to one leading slash and no trailing one; a bare `/` or empty
