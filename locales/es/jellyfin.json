@@ -5,6 +5,8 @@
   "jellyfin.login.quick_connect_intro": "En un teléfono u ordenador con la sesión de Jellyfin iniciada, abre tu perfil, elige Quick Connect y escribe este código.",
   "jellyfin.login.server_label": "Dirección del servidor",
   "jellyfin.login.server_hint": "192.168.1.20:8096",
+  "jellyfin.login.path_label": "Ruta (opcional)",
+  "jellyfin.login.path_hint": "/jellyfin",
   "jellyfin.login.server_row": "Servidor",
   "jellyfin.login.username": "Usuario",
   "jellyfin.login.password": "Contraseña",

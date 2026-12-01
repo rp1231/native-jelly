@@ -5,6 +5,8 @@
   "jellyfin.login.quick_connect_intro": "На телефоне или компьютере с входом в Jellyfin откройте свой профиль, выберите Quick Connect и введите этот код.",
   "jellyfin.login.server_label": "Адрес сервера",
   "jellyfin.login.server_hint": "192.168.1.20:8096",
+  "jellyfin.login.path_label": "Путь (необязательно)",
+  "jellyfin.login.path_hint": "/jellyfin",
   "jellyfin.login.server_row": "Сервер",
   "jellyfin.login.username": "Имя пользователя",
   "jellyfin.login.password": "Пароль",

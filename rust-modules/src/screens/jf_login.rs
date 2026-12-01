@@ -58,12 +58,16 @@ use nj_platform::i18n::msg;
 
 use super::registry::{word, AppFx, AppLike, JfAuthCmd, JfAuthReply, LoopReq};
 
-pub(crate) const SHAPE: &str = "JfLoginScreen{entry:u32,instance:u32,step:server|credentials|quick_connect|pick|consent,server_len:u32,user_len:u32,pass_len:u32,editing:Option<u32>,busy:Option<connecting|signing_in|starting|adopting>,waiting:bool,error:bool,origin:bool,adding:bool,people:u32,picked:bool,consent:Option<internet:bool>}";
+pub(crate) const SHAPE: &str = "JfLoginScreen{entry:u32,instance:u32,step:server|credentials|quick_connect|pick|consent,server_len:u32,mount_len:u32,user_len:u32,pass_len:u32,editing:Option<u32>,busy:Option<connecting|signing_in|starting|adopting>,waiting:bool,error:bool,origin:bool,adding:bool,people:u32,picked:bool,consent:Option<internet:bool>}";
 
 const SERVER: u32 = 1;
 const CONNECT: u32 = 2;
 const USER: u32 = 3;
 const PASS: u32 = 4;
+/// The optional second server field: the URL path a Jellyfin API is mounted under (`/jellyfin`),
+/// entered apart from the host so each stays a single on-screen-keyboard commit — LG's SDL caps
+/// one `SDL_TEXTINPUT` commit at 31 bytes, which a mounted URL (`host/jellyfin`) exceeds.
+const MOUNT: u32 = 13;
 const SIGN_IN: u32 = 5;
 const QUICK: u32 = 6;
 const CHANGE: u32 = 7;
@@ -210,6 +214,8 @@ pub(crate) struct JfLoginScreen {
     instance: InstanceId,
     stage: Stage,
     server: TextBuffer,
+    /// The optional mount path (`/jellyfin`); folded onto the host by [`combined_address`].
+    mount: TextBuffer,
     user: TextBuffer,
     pass: TextBuffer,
     editing: Option<u32>,
@@ -289,6 +295,7 @@ impl JfLoginScreen {
             instance,
             stage: Stage::Server,
             server: TextBuffer::new(server, caret),
+            mount: TextBuffer::new(String::new(), 0),
             user: TextBuffer::new(String::new(), 0),
             pass: TextBuffer::new(String::new(), 0),
             editing: None,
@@ -319,7 +326,7 @@ impl JfLoginScreen {
 
     fn fields(&self) -> &'static [u32] {
         match self.stage {
-            Stage::Server => &[SERVER],
+            Stage::Server => &[SERVER, MOUNT],
             // The person picked from the server's list has their name already: only the password.
             Stage::Credentials if self.picked.is_some() => &[PASS],
             Stage::Credentials => &[USER, PASS],
@@ -359,7 +366,7 @@ impl JfLoginScreen {
     fn order(&self) -> Vec<u32> {
         match self.stage {
             Stage::Server => {
-                let mut v = vec![SERVER, CONNECT];
+                let mut v = vec![SERVER, MOUNT, CONNECT];
                 if self.recent.is_some() {
                     v.push(RECENT);
                 }
@@ -442,6 +449,7 @@ impl JfLoginScreen {
 
     fn buffer(&self, elem: u32) -> &TextBuffer {
         match elem {
+            MOUNT => &self.mount,
             USER => &self.user,
             PASS => &self.pass,
             _ => &self.server,
@@ -450,9 +458,25 @@ impl JfLoginScreen {
 
     fn buffer_mut(&mut self, elem: u32) -> &mut TextBuffer {
         match elem {
+            MOUNT => &mut self.mount,
             USER => &mut self.user,
             PASS => &mut self.pass,
             _ => &mut self.server,
+        }
+    }
+
+    /// The address to probe: the host field, with the path field folded on as the Jellyfin
+    /// [`Origin::mount`] when it is set. Entered as two fields so each is a single on-screen
+    /// commit (LG's SDL truncates one `SDL_TEXTINPUT` at 31 bytes, which a mounted URL exceeds);
+    /// `jf::address::candidates` then re-extracts the mount. A full URL typed into the host field
+    /// alone still works — an empty path leaves it untouched.
+    fn combined_address(&self) -> String {
+        let host = self.server.text().trim();
+        let mount = self.mount.text().trim().trim_matches('/');
+        if mount.is_empty() {
+            host.to_owned()
+        } else {
+            format!("{}/{mount}", host.trim_end_matches('/'))
         }
     }
 
@@ -540,7 +564,7 @@ impl JfLoginScreen {
     }
 
     fn connect<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
-        let candidates = crate::jf::address::candidates(self.server.text());
+        let candidates = crate::jf::address::candidates(&self.combined_address());
         if candidates.is_empty() {
             self.error = Some(msg::jellyfin_login_error_address().to_owned());
             fx.invalidate(Provenance::Input);
@@ -724,6 +748,9 @@ impl JfLoginScreen {
                     let address = recent.address.clone();
                     let caret = address.len();
                     self.server = TextBuffer::new(address, caret);
+                    // The recent address is a whole `host:port`; reconnect to it verbatim, not
+                    // folded with a path left in the mount field from a prior attempt.
+                    self.mount = TextBuffer::new(String::new(), 0);
                     self.connect(fx);
                 }
             }
@@ -880,6 +907,8 @@ impl JfLoginScreen {
         match self.stage {
             Stage::Server => {
                 field(&mut form, &mut y, SERVER);
+                y += theme::space::MD;
+                field(&mut form, &mut y, MOUNT);
                 y += theme::space::XS;
                 form.hint = Some(Rect::new(x, y, w, LABEL_H));
                 y += LABEL_H + theme::space::XS;
@@ -1051,9 +1080,17 @@ impl JfLoginScreen {
         let ink = if editing { theme::FIELD_EDITING_INK } else { theme::TEXT_PRIMARY };
         let mut caret_x = inner.x;
         if shown.is_empty() {
-            if field == SERVER && !editing {
-                Label::new(msg::jellyfin_login_server_hint_c().as_ptr(), FIELD_SZ, theme::TEXT_TERTIARY)
-                    .draw(p, inner);
+            let hint = if editing {
+                None
+            } else {
+                match field {
+                    SERVER => Some(msg::jellyfin_login_server_hint_c()),
+                    MOUNT => Some(msg::jellyfin_login_path_hint_c()),
+                    _ => None,
+                }
+            };
+            if let Some(hint) = hint {
+                Label::new(hint.as_ptr(), FIELD_SZ, theme::TEXT_TERTIARY).draw(p, inner);
             }
         } else {
             let full_w = width(&shown, measure);
@@ -1539,6 +1576,7 @@ fn button_label(button: u32) -> &'static CStr {
 fn field_label(field: u32) -> &'static CStr {
     match field {
         SERVER => msg::jellyfin_login_server_label_c(),
+        MOUNT => msg::jellyfin_login_path_label_c(),
         USER => msg::jellyfin_login_username_c(),
         PASS => msg::jellyfin_login_password_c(),
         _ => msg::jellyfin_login_code_label_c(),
@@ -1834,6 +1872,7 @@ impl LogicalState for JfLoginScreen {
             Stage::Consent => 4,
         });
         c.u32(self.server.text().len() as u32)
+            .u32(self.mount.text().len() as u32)
             .u32(self.user.text().len() as u32)
             .u32(self.pass.text().len() as u32);
         c.option(self.editing, |c, field| {
@@ -1868,10 +1907,10 @@ mod tests {
     fn each_stage_walks_its_own_elements_and_nothing_else() {
         let mut s = JfLoginScreen::new(EntryId(0), InstanceId(0));
         s.recent = None;
-        assert_eq!(s.elems().collect::<Vec<_>>(), [SERVER, CONNECT]);
+        assert_eq!(s.elems().collect::<Vec<_>>(), [SERVER, MOUNT, CONNECT]);
         assert_eq!(s.first(), SERVER);
         s.recent = Some(Recent { name: "Living Room".into(), address: "192.168.1.20:8096".into() });
-        assert_eq!(s.elems().collect::<Vec<_>>(), [SERVER, CONNECT, RECENT]);
+        assert_eq!(s.elems().collect::<Vec<_>>(), [SERVER, MOUNT, CONNECT, RECENT]);
         assert_eq!(s.first(), RECENT, "a saved server is one press from reconnecting");
         s.stage = Stage::Credentials;
         assert_eq!(s.elems().collect::<Vec<_>>(), [CHANGE, USER, PASS, SIGN_IN, QUICK]);
@@ -1879,6 +1918,33 @@ mod tests {
         s.stage = Stage::QuickConnect;
         assert_eq!(s.elems().collect::<Vec<_>>(), [USE_PASSWORD, CHANGE]);
         assert_eq!(s.first(), USE_PASSWORD);
+    }
+
+    /// The host and the optional path field fold into one address, and the parser carries the
+    /// path as the Jellyfin mount — so a mounted URL (`host/jellyfin`) can be entered as two short
+    /// fields, each a single on-screen-keyboard commit under SDL's 31-byte cap.
+    #[test]
+    fn the_path_field_folds_onto_the_host_as_the_mount() {
+        let mut s = JfLoginScreen::new(EntryId(0), InstanceId(0));
+        s.server = TextBuffer::new("aiostreams.fortheweak.cloud".into(), 0);
+        s.mount = TextBuffer::new("/jellyfin".into(), 0);
+        assert_eq!(s.combined_address(), "aiostreams.fortheweak.cloud/jellyfin");
+        let c = crate::jf::address::candidates(&s.combined_address());
+        assert!(!c.is_empty() && c.iter().all(|o| o.mount() == "/jellyfin"),
+            "the parser carries the path as the mount on every candidate");
+        // A path without the leading slash is normalized to the same thing.
+        s.mount = TextBuffer::new("jellyfin".into(), 0);
+        assert_eq!(s.combined_address(), "aiostreams.fortheweak.cloud/jellyfin");
+        // No path → just the host: the ordinary root-mounted Jellyfin server, untouched.
+        s.mount = TextBuffer::new(String::new(), 0);
+        assert_eq!(s.combined_address(), "aiostreams.fortheweak.cloud");
+        // A whole URL typed into the host field alone still works, path and all.
+        s.server = TextBuffer::new("https://host/jellyfin".into(), 0);
+        assert_eq!(s.combined_address(), "https://host/jellyfin");
+        // A trailing slash on the host is not doubled when a path is folded on.
+        s.server = TextBuffer::new("host/".into(), 0);
+        s.mount = TextBuffer::new("jellyfin".into(), 0);
+        assert_eq!(s.combined_address(), "host/jellyfin");
     }
 
     /// After a sign-out the sign-in screen still offers the server signed in to last as *Recent*,

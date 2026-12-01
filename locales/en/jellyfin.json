@@ -23,6 +23,14 @@
     "value": "192.168.1.20:8096",
     "description": "Jellyfin sign-in: example shown in the empty server address field (an IP address and port, keep it as is)"
   },
+  "jellyfin.login.path_label": {
+    "value": "Path (optional)",
+    "description": "Jellyfin sign-in: label over the optional second field that holds the URL path a Jellyfin API is mounted under, such as /jellyfin; most servers need none"
+  },
+  "jellyfin.login.path_hint": {
+    "value": "/jellyfin",
+    "description": "Jellyfin sign-in: example shown in the empty path field (a URL path, keep it as is)"
+  },
   "jellyfin.login.server_row": {
     "value": "Server",
     "description": "Jellyfin sign-in: label over the name of the server being signed in to"
