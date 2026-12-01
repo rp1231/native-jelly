@@ -2239,7 +2239,9 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0x25225533d7b73f9f. Synthetic anchors are rerecorded.
 // Rapid taps also record their latest deferred jump while a previous seek lands.
 // Previous pin: 0xc64a75618ef316c8. Synthetic anchors are rerecorded.
-const SCREEN_SHAPES_PIN: u64 = 0x682dd283a9d69632;
+// JfLoginScreen gained a mount_len field (the server step's separate path field).
+// Previous pin: 0x682dd283a9d69632.
+const SCREEN_SHAPES_PIN: u64 = 0x2c6d09a8a49c8a0f;
 
 #[cfg(test)]
 mod arg_tests {
