@@ -190,6 +190,10 @@ struct Recent {
     name: String,
     /// What the address field would hold: `host:port`.
     address: String,
+    /// The server's mount ([`Origin::mount`]), `""` at the host root — carried so a one-press
+    /// reconnect to a mounted server (AIOStreams' `/jellyfin`) targets the full origin, not just
+    /// its host.
+    mount: String,
 }
 
 /// Every rect the panel draws, in screen space.
@@ -286,7 +290,7 @@ impl JfLoginScreen {
             let address =
                 if host.contains(':') { format!("[{host}]:{}", origin.port()) } else { format!("{host}:{}", origin.port()) };
             let name = if stored.server_name.trim().is_empty() { address.clone() } else { stored.server_name.clone() };
-            Some(Recent { name, address })
+            Some(Recent { name, address, mount: origin.mount().to_owned() })
         });
         let server = String::new();
         let caret = 0;
@@ -741,16 +745,16 @@ impl JfLoginScreen {
             return;
         }
         match elem {
-            SERVER | USER | PASS => self.open(elem, fx),
+            SERVER | MOUNT | USER | PASS => self.open(elem, fx),
             CONNECT => self.connect(fx),
             RECENT => {
                 if let Some(recent) = &self.recent {
                     let address = recent.address.clone();
-                    let caret = address.len();
-                    self.server = TextBuffer::new(address, caret);
-                    // The recent address is a whole `host:port`; reconnect to it verbatim, not
-                    // folded with a path left in the mount field from a prior attempt.
-                    self.mount = TextBuffer::new(String::new(), 0);
+                    let mount = recent.mount.clone();
+                    self.server = TextBuffer::new(address.clone(), address.len());
+                    // Restore the saved server's mount (`/jellyfin`) too, so the reconnect targets
+                    // the full origin rather than just its host; empty for a root-mounted server.
+                    self.mount = TextBuffer::new(mount.clone(), mount.len());
                     self.connect(fx);
                 }
             }
@@ -1909,7 +1913,7 @@ mod tests {
         s.recent = None;
         assert_eq!(s.elems().collect::<Vec<_>>(), [SERVER, MOUNT, CONNECT]);
         assert_eq!(s.first(), SERVER);
-        s.recent = Some(Recent { name: "Living Room".into(), address: "192.168.1.20:8096".into() });
+        s.recent = Some(Recent { name: "Living Room".into(), address: "192.168.1.20:8096".into(), mount: String::new() });
         assert_eq!(s.elems().collect::<Vec<_>>(), [SERVER, MOUNT, CONNECT, RECENT]);
         assert_eq!(s.first(), RECENT, "a saved server is one press from reconnecting");
         s.stage = Stage::Credentials;
@@ -1968,10 +1972,38 @@ mod tests {
         store::set_live(Some(Stored::new(&origin, &signed_in)));
         store::set_live(None);
         let s = JfLoginScreen::new(EntryId(0), InstanceId(0));
-        assert_eq!(s.recent, Some(Recent { name: "Living Room".into(), address: "192.168.1.20:8096".into() }));
+        assert_eq!(s.recent, Some(Recent { name: "Living Room".into(), address: "192.168.1.20:8096".into(), mount: String::new() }));
         assert_eq!(s.first(), RECENT);
         store::forget_everything();
         assert_eq!(JfLoginScreen::new(EntryId(0), InstanceId(0)).recent, None);
+    }
+
+    /// A mounted server (AIOStreams' `/jellyfin`) comes back as *Recent* with its path intact, so a
+    /// one-press reconnect targets the whole origin rather than just the host.
+    #[test]
+    fn recent_preserves_a_mounted_servers_path() {
+        use crate::jf::auth::SignedIn;
+        use crate::jf::store::{self, Stored};
+        let _g = nj_base::testlock::serial();
+        let origin = crate::catalog::Origin::parse("https://aio.example.com:443").unwrap().with_mount("/jellyfin");
+        assert_eq!(origin.mount(), "/jellyfin");
+        let signed_in = SignedIn {
+            token: "tok".into(),
+            user_id: "u1".into(),
+            user_name: "Sam".into(),
+            server_id: "AB-CD".into(),
+            server_name: "AIOStreams".into(),
+            server_version: "10.11.0".into(),
+            device_user: "sam".into(),
+            image_tag: String::new(),
+        };
+        store::set_live(Some(Stored::new(&origin, &signed_in)));
+        store::set_live(None);
+        let recent = JfLoginScreen::new(EntryId(0), InstanceId(0))
+            .recent
+            .expect("a mounted server is still offered as recent");
+        assert_eq!(recent.mount, "/jellyfin", "the mount is carried so reconnect targets the full origin");
+        store::forget_everything();
     }
 
     #[test]
