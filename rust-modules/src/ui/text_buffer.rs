@@ -6,13 +6,18 @@
 pub(crate) struct TextBuffer {
     text: String,
     caret: usize,
+    /// Whether the PREVIOUS edit was a multi-character commit landing at the caret — the signature
+    /// of a paste in progress. The word-prediction replace in [`Self::commit`] fires only when this
+    /// is clear, so the 2nd-and-later chunks of a streamed paste extend the draft instead of each
+    /// replacing the whole value typed so far. See the `commit` doc.
+    in_paste_run: bool,
 }
 
 impl TextBuffer {
     pub(crate) fn new(text: String, caret: usize) -> Self {
         let mut caret = caret.min(text.len());
         while !text.is_char_boundary(caret) { caret -= 1; }
-        Self { text, caret }
+        Self { text, caret, in_paste_run: false }
     }
     pub(crate) fn text(&self) -> &str { &self.text }
     pub(crate) fn caret(&self) -> usize { self.caret }
@@ -30,30 +35,46 @@ impl TextBuffer {
         }
     }
 
-    /// A literal insertion, unlike the TV's prediction-bearing commit.
+    /// A literal insertion, unlike the TV's prediction-bearing commit. Ends any paste run — a
+    /// direct insert is not a streamed commit, so the next commit is free to predict again.
     pub(crate) fn insert(&mut self, text: &str) {
         self.text.insert_str(self.caret, text);
         self.caret += text.len();
+        self.in_paste_run = false;
     }
 
     /// LG sends a whole prediction without a corresponding deletion event (docs/search.md).
     /// Preserve the commit boundary: splitting it into chars loses that replacement signal.
+    ///
+    /// **The word-prediction replace is suppressed mid-paste.** SDL packs committed IME text into an
+    /// inline `char text[32]`, so an external remote pasting a long value (a URL) delivers it as a
+    /// STREAM of multi-character commits, each ≤31 bytes. [`replaces_word_at`] replaces back to the
+    /// last whitespace on any multi-character commit at the caret end — and a URL has none, so every
+    /// chunk after the first replaced the whole value so far and only the final ~31 bytes survived.
+    /// A prediction is single-character typing (`s`,`u`,`m`) followed by ONE multi-character commit
+    /// (`summer `); a paste is a RUN of multi-character commits. So the replace fires only when the
+    /// previous edit was not itself a multi-character commit ([`Self::in_paste_run`]).
     pub(crate) fn commit(&mut self, text: &str) {
-        if let Some(start) = replaces_word_at(&self.text, self.caret, text) {
-            self.text.replace_range(start..self.caret, "");
-            self.caret = start;
+        let multichar = text.chars().count() >= 2;
+        if !self.in_paste_run {
+            if let Some(start) = replaces_word_at(&self.text, self.caret, text) {
+                self.text.replace_range(start..self.caret, "");
+                self.caret = start;
+            }
         }
-        self.insert(text);
+        self.insert(text); // clears in_paste_run; the line below sets the real value
+        self.in_paste_run = multichar;
     }
 
     pub(crate) fn backspace(&mut self) {
         let previous = prev_boundary(&self.text, self.caret);
         self.text.replace_range(previous..self.caret, "");
         self.caret = previous;
+        self.in_paste_run = false;
     }
-    pub(crate) fn clear(&mut self) { self.text.clear(); self.caret = 0; }
-    pub(crate) fn left(&mut self) { self.caret = prev_boundary(&self.text, self.caret); }
-    pub(crate) fn right(&mut self) { self.caret = next_boundary(&self.text, self.caret); }
+    pub(crate) fn clear(&mut self) { self.text.clear(); self.caret = 0; self.in_paste_run = false; }
+    pub(crate) fn left(&mut self) { self.caret = prev_boundary(&self.text, self.caret); self.in_paste_run = false; }
+    pub(crate) fn right(&mut self) { self.caret = next_boundary(&self.text, self.caret); self.in_paste_run = false; }
 }
 
 fn prev_boundary(q: &str, at: usize) -> usize {
@@ -143,6 +164,46 @@ mod tests {
         assert_eq!((draft.text(), draft.caret()), ("", 0));
         draft.backspace(); draft.left(); draft.right();
         assert_eq!((draft.text(), draft.caret()), ("", 0));
+    }
+
+    /// **A streamed paste must not be eaten by the word-prediction rule.** SDL's inline
+    /// `char text[32]` caps one commit at 31 bytes, so an external remote pasting a long URL
+    /// delivers it as several multi-character commits with no whitespace. Before the fix, each
+    /// chunk after the first replaced the whole value so far (no space → replace from 0), leaving
+    /// only the final ~31 bytes. Every chunk must EXTEND the draft instead.
+    #[test]
+    fn a_streamed_paste_is_appended_not_replaced_chunk_by_chunk() {
+        let url = "https://aiostreams.example.com/jellyfin/Items?searchTerm=the+matrix&limit=50";
+        // Split into 31-byte-ish chunks on char boundaries, the way SDL's text[32] delivers them.
+        let mut chunks = Vec::new();
+        let mut rest = url;
+        while !rest.is_empty() {
+            let mut n = rest.len().min(31);
+            while n > 0 && !rest.is_char_boundary(n) { n -= 1; }
+            chunks.push(&rest[..n]);
+            rest = &rest[n..];
+        }
+        assert!(chunks.len() >= 3, "the fixture must actually span several commits");
+
+        let mut draft = TextBuffer::new(String::new(), 0);
+        for chunk in &chunks { draft.commit(chunk); }
+        assert_eq!(draft.text(), url, "the whole pasted URL survives, not just the last chunk");
+        assert_eq!(draft.caret(), draft.text().len());
+    }
+
+    /// The paste-run guard must not disturb a genuine prediction, which is the whole reason
+    /// [`replaces_word_at`] exists. Single-character typing then one multi-character commit still
+    /// replaces the word being typed.
+    #[test]
+    fn a_prediction_after_single_key_typing_still_replaces() {
+        let mut draft = TextBuffer::new(String::new(), 0);
+        for k in ["s", "u", "m"] { draft.commit(k); }
+        draft.commit("summer ");
+        assert_eq!(draft.text(), "summer ");
+        // …and a second word: keys reset the run, so its prediction replaces too.
+        for k in ["h", "o", "l"] { draft.commit(k); }
+        draft.commit("holiday ");
+        assert_eq!(draft.text(), "summer holiday ");
     }
 
     #[test]
