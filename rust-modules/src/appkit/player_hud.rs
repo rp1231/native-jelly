@@ -2660,7 +2660,7 @@ mod tests {
     }
 
     fn readout_of(e: &crate::player::ErrorShape) -> FailureReadout {
-        let cx = crate::player::FailureContext { forced: true, can_retry: true, repair_idle: true };
+        let cx = crate::player::FailureContext { forced: true, direct_play_disabled: false, can_retry: true, repair_idle: true };
         FailureReadout::of(e, crate::player::failure_actions(e.kind, cx), "0.7.0 · webOS 4.5 · code".into())
     }
 
@@ -2670,10 +2670,10 @@ mod tests {
     #[test]
     fn the_forced_readout_says_what_and_why_once_and_draws_the_diagnostics_as_the_footer() {
         use crate::player::FailureAction as A;
-        let verdict = crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video).text().to_owned();
+        let verdict = crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video);
         let e = crate::player::failtest_policy_shape_for_test(&verdict);
         let r = readout_of(&e);
-        assert_eq!(r.reason(), verdict.as_str());
+        assert_eq!(r.reason(), verdict.text());
         assert_eq!(r.note(), None, "the verdict already names the cause");
         assert_eq!(r.actions(), &[A::PlayAutomatically, A::Back]);
         assert_eq!(r.footer(), "0.7.0 · webOS 4.5 · code");
@@ -2685,12 +2685,34 @@ mod tests {
             "the footer line is drawn at the foot of the screen: {texts:?}");
     }
 
+    #[test]
+    fn direct_play_disabled_readout_uses_alert_glyph_and_verdict_without_note() {
+        use crate::player::FailureAction as A;
+        let verdict = crate::route::PlayVerdict::DirectPlayDisabled;
+        let e = crate::player::failtest_policy_shape_for_test(&verdict);
+        let cx = crate::player::FailureContext {
+            forced: false,
+            direct_play_disabled: true,
+            can_retry: true,
+            repair_idle: true,
+        };
+        let r = FailureReadout::of(
+            &e,
+            crate::player::failure_actions(e.kind, cx),
+            "0.7.0 · webOS 4.5 · code".into(),
+        );
+        assert_eq!(r.glyph, crate::ui::icons::Icon::Alert);
+        assert_eq!(r.reason(), verdict.text());
+        assert_eq!(r.note(), None);
+        assert_eq!(r.actions(), &[A::PlayAutomatically, A::Back]);
+    }
+
     /// The read-out's row, note and footer stack top to bottom inside the safe band, and the
     /// footer never meets the row.
     #[test]
     fn the_diagnostics_footer_sits_below_the_row_inside_the_safe_bottom_band() {
         use nj_base::fontcov::advances::ShippedMeasure;
-        let verdict = crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video).text().to_owned();
+        let verdict = crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video);
         let e = crate::player::failtest_policy_shape_for_test(&verdict);
         let r = readout_of(&e);
         let row_bottom = r.frames(&ShippedMeasure).iter().flatten().map(|f| f.y + f.h).fold(0.0, f32::max);

@@ -133,6 +133,8 @@
   "widgets.reason.load_timeout": "El televisor no terminó de iniciar el flujo de vídeo a tiempo",
   "widgets.failure.forced_playback": "Error de reproducción: Forzar reproducción directa no pudo reproducir este flujo",
   "widgets.panel.forced_playback": "Forzar reproducción directa no pudo usar el flujo original; la alternativa automática está desactivada",
+  "widgets.failure.direct_play_disabled": "Error de reproducción: la reproducción directa está desactivada",
+  "widgets.panel.direct_play_disabled": "la reproducción directa está desactivada; este flujo solo original requiere Automático",
   "widgets.reason.forced_playback": "Forzar reproducción directa no pudo reproducir este flujo",
   "widgets.reason.forced_playback_help": "Forzar reproducción directa está activado, así que el servidor no pudo ofrecer un flujo convertido.",
   "widgets.repair.question": "¿Reparar el entorno aislado de Native Jelly?",

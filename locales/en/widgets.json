@@ -540,6 +540,14 @@
     "value": "Force Direct Play could not use the original stream; automatic fallback is disabled",
     "description": "panel forced_playback"
   },
+  "widgets.failure.direct_play_disabled": {
+    "value": "Playback failed — Direct Play is disabled",
+    "description": "failure direct_play_disabled"
+  },
+  "widgets.panel.direct_play_disabled": {
+    "value": "Direct Play is disabled; this original-only stream requires Auto",
+    "description": "panel direct_play_disabled"
+  },
   "widgets.reason.forced_playback": {
     "value": "Force Direct Play could not play this stream",
     "description": "reason forced_playback"
