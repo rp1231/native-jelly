@@ -1067,8 +1067,10 @@ fn error_shape(
     // the request was refused at `/decision` or by the app's own Direct Play policy before any of
     // the signals below could exist (no engine ran, so `no_video` is simply false here). Only
     // `PlayVerdict::Server` blames the server; `DirectPlayDisabled` and `Forced` name the app's
-    // own policy setting.
+    // own policy setting, and `Declined` names the app's own decline of direct play before the
+    // server's want of a conversion (#6).
     if let Some(v) = verdict {
+        use crate::route::DirectPlayDecline;
         return match v {
             crate::route::PlayVerdict::Server(_) => ErrorShape {
                 kind: FailureKind::DecisionRefused,
@@ -1088,6 +1090,29 @@ fn error_shape(
                 caption: nj_platform::i18n::msg::widgets_failure_direct_play_disabled_c(),
                 panel: nj_platform::i18n::msg::widgets_panel_direct_play_disabled(),
                 readout: nj_platform::i18n::msg::widgets_verdict_direct_play_disabled(),
+                detail: std::borrow::Cow::Owned(v.text().to_owned()),
+                no_pass: false,
+            },
+            // The viewer's Direct Play setting declined the original: a policy refusal, worded as
+            // the setting, whose row offers the switch back to Auto. The verdict, drawn as the
+            // reason, also says the server had no conversion.
+            crate::route::PlayVerdict::Declined(DirectPlayDecline::Setting) => ErrorShape {
+                kind: FailureKind::PlaybackPolicy,
+                caption: nj_platform::i18n::msg::widgets_failure_direct_play_disabled_c(),
+                panel: nj_platform::i18n::msg::widgets_panel_declined(),
+                readout: nj_platform::i18n::msg::widgets_verdict_declined_setting(),
+                detail: std::borrow::Cow::Owned(v.text().to_owned()),
+                no_pass: false,
+            },
+            // This TV, the link or the rung declined the original, and the server then offered no
+            // conversion. The server WAS asked and did refuse, so the kind (and its wire code) stays
+            // `DecisionRefused`; the words stop saying the server alone could not play the file,
+            // and the verdict beneath names the app's reason.
+            crate::route::PlayVerdict::Declined(_) => ErrorShape {
+                kind: FailureKind::DecisionRefused,
+                caption: nj_platform::i18n::msg::widgets_failure_declined_c(),
+                panel: nj_platform::i18n::msg::widgets_panel_declined(),
+                readout: nj_platform::i18n::msg::widgets_reason_declined(),
                 detail: std::borrow::Cow::Owned(v.text().to_owned()),
                 no_pass: false,
             },
@@ -2638,6 +2663,67 @@ mod tests {
         assert!(!shape.readout.contains("server"));
         assert!(!shape.caption.to_str().unwrap().contains("server"));
         assert!(!shape.no_pass);
+    }
+
+    /// **#6: the app's own decline, then no conversion.** When Direct Play Disabled is why the
+    /// original was not played, the read-out names the setting and offers the switch back to Auto;
+    /// the server's inability to convert is still said, in the verdict, because it is also true.
+    #[test]
+    fn a_decline_for_the_direct_play_setting_names_the_setting_and_offers_auto() {
+        use crate::route::{DirectPlayDecline, PlayVerdict};
+        let _g = nj_base::testlock::serial();
+        let verdict = PlayVerdict::Declined(DirectPlayDecline::Setting);
+        let mut ps = crate::route::PlaybackSession::default();
+        crate::route::refuse_for_test(&mut ps, verdict.clone());
+        let shape = error_now(&ps);
+        assert_eq!(shape.kind, FailureKind::PlaybackPolicy);
+        assert_eq!(shape.detail, verdict.text());
+        assert_eq!(shape.caption, nj_platform::i18n::msg::widgets_failure_direct_play_disabled_c());
+        assert!(!shape.caption.to_str().unwrap().contains("server"));
+        assert!(shape.detail.contains("Direct Play") && shape.detail.contains("Auto"), "{}", shape.detail);
+        assert!(!shape.no_pass);
+        let cx = FailureContext { can_retry: true, ..failure_context(&ps) };
+        assert!(cx.direct_play_disabled, "the verdict itself says the setting refused");
+        assert_eq!(failure_actions(shape.kind, cx), [FailureAction::PlayAutomatically, FailureAction::Back]);
+    }
+
+    /// The other declines (this TV, the link, the rung) keep the server-refusal kind — the server
+    /// was asked, and it did answer with no way to play — but the caption and read-out no longer
+    /// say the server alone could not play the file, and the verdict names the app's reason.
+    #[test]
+    fn a_local_decline_then_no_conversion_names_the_apps_reason_not_the_server_alone() {
+        use crate::catalog::serverinfo::Subscription as Sub;
+        use crate::route::{DirectPlayDecline as D, PlayVerdict};
+        use nj_platform::i18n::msg;
+        for why in [D::Connection, D::Quality, D::Container, D::Video, D::Audio] {
+            let verdict = PlayVerdict::Declined(why);
+            let shape = with_forced_playback_context(
+                error_shape(false, false, Sub::No, Some(&verdict), RuntimeFailure::Unknown), false);
+            assert_eq!(shape.kind, FailureKind::DecisionRefused, "{why:?}");
+            assert_eq!(shape.caption, msg::widgets_failure_declined_c(), "{why:?}");
+            assert_eq!(shape.readout, msg::widgets_reason_declined(), "{why:?}");
+            assert_eq!(shape.panel, msg::widgets_panel_declined(), "{why:?}");
+            assert_eq!(shape.detail, verdict.text(), "{why:?}");
+            assert_ne!(shape.detail, msg::widgets_verdict_server_no_delivery(), "{why:?}");
+            assert!(!shape.no_pass, "{why:?}");
+        }
+        let quality = FailureContext { forced: false, direct_play_disabled: false, can_retry: true, repair_idle: true };
+        assert!(failure_actions(FailureKind::DecisionRefused, quality).contains(&FailureAction::ChangeQuality),
+            "a rung decline is fixed from the ladder");
+    }
+
+    /// A genuine server refusal keeps the server's read-out, word for word.
+    #[test]
+    fn a_server_no_delivery_refusal_still_reads_as_the_servers() {
+        use crate::catalog::serverinfo::Subscription as Sub;
+        use nj_platform::i18n::msg;
+        let verdict = crate::route::PlayVerdict::Server(crate::catalog::Refusal::NoDeliveryMethod);
+        let shape = error_shape(false, false, Sub::Yes, Some(&verdict), RuntimeFailure::Unknown);
+        assert_eq!(shape.kind, FailureKind::DecisionRefused);
+        assert_eq!(shape.caption, msg::widgets_failure_refused_c());
+        assert_eq!(shape.readout, msg::widgets_reason_refused());
+        assert_eq!(shape.panel, msg::widgets_panel_refused());
+        assert_eq!(shape.detail, msg::widgets_verdict_server_no_delivery());
     }
 
     /// **Each cause converts to its own telemetry class, under the code it always had.** The class

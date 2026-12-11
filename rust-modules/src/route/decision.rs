@@ -133,8 +133,9 @@ pub(crate) struct PlaybackSession {
     /// The PRE-FLIGHT refusal for the last resolve, or None.
     ///
     /// `Some(_)` means this playback never got a URL, decided BEFORE a byte of video moved: the
-    /// server refused (`PlayVerdict::Server`, a typed `PlaybackInfo` refusal) or
-    /// the app's own Direct Play policy did. The read-out words it from the catalog.
+    /// server refused (`PlayVerdict::Server`, a typed `PlaybackInfo` refusal), the app's own
+    /// Direct Play policy did, or the app declined direct play and the server then had no
+    /// conversion (`PlayVerdict::Declined`). The read-out words it from the catalog.
     ///
     /// [`apply_plan`] installs it and [`request_play`] retires it, so it always describes the item
     /// the player is showing.
@@ -4373,9 +4374,12 @@ pub(crate) fn play_verdict(ps: &PlaybackSession) -> Option<&str> {
 }
 /// Did the SERVER refuse this playback (`PlaybackInfo` answered with no way to serve it)? `false`
 /// for the app's own refusals (Direct Play off, Force Direct Play), where the server was never
-/// asked to decide. The sentence is [`play_verdict`], and it never reaches a report. MAIN THREAD.
+/// asked to decide. `true` for [`PlayVerdict::Declined`]: the app declined direct play, but the
+/// server was then asked for a conversion and offered none — the read-out names the app's reason,
+/// the report still records the server's answer. The sentence is [`play_verdict`], and it never
+/// reaches a report. MAIN THREAD.
 pub(crate) fn server_refused(ps: &PlaybackSession) -> bool {
-    matches!(ps.play_verdict, Some(PlayVerdict::Server(_)))
+    matches!(ps.play_verdict, Some(PlayVerdict::Server(_) | PlayVerdict::Declined(_)))
 }
 pub(crate) fn engine_failure(ps: &PlaybackSession) -> Option<crate::player::RuntimeFailure> {
     ps.engine_failure
@@ -5928,7 +5932,10 @@ pub(crate) fn forced_direct_play(ps: &PlaybackSession) -> bool {
 }
 pub(crate) fn direct_play_disabled(ps: &PlaybackSession) -> bool {
     ps.direct_play_mode == DirectPlayMode::Disabled
-        || matches!(ps.play_verdict, Some(PlayVerdict::DirectPlayDisabled))
+        || matches!(
+            ps.play_verdict,
+            Some(PlayVerdict::DirectPlayDisabled | PlayVerdict::Declined(DirectPlayDecline::Setting))
+        )
 }
 
 pub(crate) fn audio_track_direct_plays(ps: &PlaybackSession, codec: &str, channels: i64) -> bool {

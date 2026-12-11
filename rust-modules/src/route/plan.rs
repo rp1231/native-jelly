@@ -680,6 +680,28 @@ pub(crate) enum PlayVerdict {
     DirectPlayDisabled,
     /// Force Direct Play is on, and this is why the original cannot play.
     Forced(ForcedFailure),
+    /// The app's own gate declined direct play for this reason, and the server then offered no
+    /// conversion either (`Refusal::NoDeliveryMethod`). Both are true, and the read-out says both:
+    /// the server is not blamed for the original the app chose not to play (#6).
+    Declined(DirectPlayDecline),
+}
+
+/// Which of the app's own gates declined direct play ([`direct_play_decline`]). Each names what the
+/// viewer could change, where anything can be changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectPlayDecline {
+    /// The Direct Play setting is Disabled.
+    Setting,
+    /// The link to the server (a relay) does not carry the original file.
+    Connection,
+    /// The chosen quality rung kept a source that does not state its codecs from playing as it is.
+    Quality,
+    /// The container is not one this pipeline streams.
+    Container,
+    /// The video is not one this TV shows as it is (codec, frame size, Dolby Vision layering).
+    Video,
+    /// No audio track is one this TV decodes.
+    Audio,
 }
 
 /// The limitation a Force Direct Play verdict names. Each one carries the same recovery step.
@@ -711,6 +733,14 @@ impl PlayVerdict {
                 Refusal::Unrecognized(_) => msg::widgets_verdict_server_refused(),
             },
             Self::DirectPlayDisabled => msg::widgets_verdict_direct_play_disabled(),
+            Self::Declined(why) => match why {
+                DirectPlayDecline::Setting => msg::widgets_verdict_declined_setting(),
+                DirectPlayDecline::Connection => msg::widgets_verdict_declined_connection(),
+                DirectPlayDecline::Quality => msg::widgets_verdict_declined_quality(),
+                DirectPlayDecline::Container => msg::widgets_verdict_declined_container(),
+                DirectPlayDecline::Video => msg::widgets_verdict_declined_video(),
+                DirectPlayDecline::Audio => msg::widgets_verdict_declined_audio(),
+            },
             Self::Forced(why) => match why {
                 ForcedFailure::NoOriginal => msg::widgets_verdict_forced_no_original(),
                 ForcedFailure::Container => msg::widgets_verdict_forced_container(),
@@ -1359,6 +1389,20 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
             .or((env.sub_sid > 0).then_some(env.sub_sid))
             .unwrap_or(0)
     };
+    // The same gates `direct_candidate` composed, kept apart so a refusal can name the one that
+    // declined (`direct_play_decline`).
+    let decline_facts = DeclineFacts {
+        mode: env.direct_play_mode,
+        link_allows: crate::catalog::link_policy(location).direct_play,
+        quality_allows: quality_policy(playback_quality, true, env.src_kbps, src_w, src_h).direct_play,
+        live,
+        streamable: streamable && !part.is_empty(),
+        video_dp,
+        vcodec,
+        dv_refused: dv.refusal().is_some(),
+        audio_dp: audio_sel.is_some() || tracks.is_empty(),
+        tracks,
+    };
     let negotiation = client.negotiate(&crate::catalog::PlaybackAsk {
         rk,
         session: &session,
@@ -1389,8 +1433,21 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
         crate::catalog::Negotiation::Playable(n) => n,
         crate::catalog::Negotiation::Refused(why) => {
             crate::player::log(&format!("playbackinfo: REFUSED — {}", why.code()));
+            // **Whose refusal it is (#6).** No delivery method after the app itself declined direct
+            // play is the app's decline first: the read-out names it (and what would change it)
+            // rather than saying the server could not send the file it was never asked to send. A
+            // refusal the server stated (`ErrorCode`), or one after the app offered direct play,
+            // stays the server's.
+            let declined = (!forced && !direct_candidate && matches!(why, crate::catalog::Refusal::NoDeliveryMethod))
+                .then(|| direct_play_decline(&decline_facts))
+                .flatten();
+            if let Some(d) = declined {
+                crate::player::log(&format!("playbackinfo: direct play was declined here ({d:?}); naming that, not the server"));
+            }
             plan.verdict = Some(if forced {
                 PlayVerdict::Forced(ForcedFailure::Unauthorized)
+            } else if let Some(d) = declined {
+                PlayVerdict::Declined(d)
             } else {
                 PlayVerdict::Server(why)
             });
@@ -1907,6 +1964,65 @@ pub(super) fn direct_play_unproven(f: &Unproven<'_>) -> bool {
         && (f.video_dp || video_unknown)
         && (f.audio_dp || audio_unknown)
         && (video_unknown || audio_unknown)
+}
+
+/// What [`direct_play_decline`] judges: the same local gates `build_stream` composes into its
+/// direct-play offer, kept apart so the one that refused can be named.
+#[derive(Clone, Copy)]
+pub(super) struct DeclineFacts<'a> {
+    pub mode: DirectPlayMode,
+    /// [`crate::catalog::link_policy`]'s answer for the connection.
+    pub link_allows: bool,
+    /// [`quality_policy`]'s answer for the chosen rung (with Auto taken as allowing the original).
+    pub quality_allows: bool,
+    /// A Live TV channel: the server judges its source, not these gates.
+    pub live: bool,
+    pub streamable: bool,
+    pub video_dp: bool,
+    pub vcodec: &'a str,
+    pub dv_refused: bool,
+    pub audio_dp: bool,
+    pub tracks: &'a [crate::metadata::Stream],
+}
+
+/// PURE: which of the app's own gates declined direct play, if one did — the reason a refusal
+/// that follows (`Refusal::NoDeliveryMethod`) is the app's to name rather than the server's alone.
+///
+/// **The decline no other change could get past is the one named**, so the read-out never
+/// suggests a fix that would only meet the next refusal: the source as this TV sees it
+/// (container, video, audio) first, then the link, then the Direct Play setting. A source gate that
+/// failed only on a codec the source does not state is not a decline by itself —
+/// [`direct_play_unproven`] would have let the file play — unless the chosen quality rung is what
+/// stopped that, and then the rung is the reason. `None` when every gate passed, so a server that
+/// then offers nothing keeps the blame. A live channel's source is the server's to judge, so only
+/// the link and the setting apply to it.
+pub(super) fn direct_play_decline(f: &DeclineFacts<'_>) -> Option<DirectPlayDecline> {
+    // Force has its own verdicts and never asks the server to convert.
+    if f.mode == DirectPlayMode::Forced {
+        return None;
+    }
+    let blank = |c: &str| c.trim().is_empty();
+    let video_unknown = blank(f.vcodec) && !f.dv_refused;
+    let audio_unknown = !f.tracks.is_empty() && f.tracks.iter().all(|t| blank(&t.codec));
+    if !f.live {
+        if !f.streamable {
+            return Some(DirectPlayDecline::Container);
+        }
+        if !f.video_dp && !video_unknown {
+            return Some(DirectPlayDecline::Video);
+        }
+        if !f.audio_dp && !audio_unknown {
+            return Some(DirectPlayDecline::Audio);
+        }
+    }
+    if !f.link_allows {
+        return Some(DirectPlayDecline::Connection);
+    }
+    if f.mode == DirectPlayMode::Disabled {
+        return Some(DirectPlayDecline::Setting);
+    }
+    let unproven = !f.live && (!f.video_dp || !f.audio_dp);
+    (unproven && !f.quality_allows).then_some(DirectPlayDecline::Quality)
 }
 
 pub(super) fn direct_play_policy(mode: DirectPlayMode, policy: crate::catalog::LinkPolicy) -> crate::catalog::LinkPolicy {

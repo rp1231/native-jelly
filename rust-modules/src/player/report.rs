@@ -1138,6 +1138,20 @@ mod tests {
         assert!(error_context(&hls).refusal.is_none());
     }
 
+    /// A decline the app made and the server then could not convert IS a server answer — the
+    /// server was asked and offered no way to play — so it carries the refusal block too; only the
+    /// read-out words it as the app's (#6).
+    #[test]
+    fn a_local_decline_the_server_could_not_convert_carries_the_refusal_block() {
+        let _g = nj_base::testlock::serial();
+        let mut ps = crate::route::PlaybackSession::default();
+        crate::route::refuse_for_test(
+            &mut ps,
+            crate::route::PlayVerdict::Declined(crate::route::DirectPlayDecline::Video),
+        );
+        assert!(error_context(&ps).refusal.is_some());
+    }
+
     /// Source codecs reach the report through the closed tables only: a name the table does not
     /// know is `other` and is never echoed, which is what keeps a file's own tag out of Sentry.
     #[test]
