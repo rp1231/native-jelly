@@ -364,6 +364,138 @@ fn an_unarmed_feed_is_untouched_by_the_conversion() {
     );
 }
 
+// -- Dolby Vision Level 5 active-area clearing ----------------------------------------
+
+#[test]
+fn dv_active_area_fits_checks_bounds_and_aspect_ratio() {
+    // 16:9 4K with 2.39:1 letterbox bars (top=276, bottom=277 -> 3840x1607, ~2.39:1) fits.
+    assert!(dv_active_area_fits(3840, 2160, 0, 0, 276, 277));
+    // All-zero offsets fit on any non-zero raster.
+    assert!(dv_active_area_fits(1920, 802, 0, 0, 0, 0));
+    // Exact aspect bounds: 3:1 widest and 1:2 narrowest.
+    assert!(dv_active_area_fits(300, 300, 0, 0, 100, 100)); // 300x100 = 3:1
+    assert!(!dv_active_area_fits(300, 300, 0, 0, 100, 101)); // 300x99 > 3:1
+    assert!(dv_active_area_fits(300, 300, 100, 100, 50, 50)); // 100x200 = 1:2
+    assert!(!dv_active_area_fits(300, 300, 100, 101, 50, 50)); // 99x200 < 1:2
+    // Offsets consuming the whole frame or exceeding it do not fit.
+    assert!(!dv_active_area_fits(1920, 1080, 0, 0, 540, 540));
+    assert!(!dv_active_area_fits(1920, 1080, 960, 960, 0, 0));
+    assert!(!dv_active_area_fits(0, 0, 0, 0, 0, 0));
+}
+
+#[test]
+fn dv_active_area_is_foreign_detects_cropped_rasters_implausible_bars_and_latches() {
+    // All-zero offsets are never foreign, even on a cropped non-16:9 raster.
+    assert!(!dv_active_area_is_foreign(1920, 802, 0, 0, 0, 0, false));
+    assert!(!dv_active_area_is_foreign(1920, 802, 0, 0, 0, 0, true));
+    // Non-16:9 raster with non-zero offsets is always foreign.
+    assert!(dv_active_area_is_foreign(1920, 802, 0, 0, 276, 277, false));
+    assert!(dv_active_area_is_foreign(1920, 802, 0, 0, 1, 0, false));
+    // 16:9 raster with plausible letterbox offsets is not foreign unless already latched.
+    assert!(!dv_active_area_is_foreign(3840, 2160, 0, 0, 276, 277, false));
+    assert!(dv_active_area_is_foreign(3840, 2160, 0, 0, 276, 277, true));
+    // 16:9 raster with implausible offsets (collapsing picture) is foreign.
+    assert!(dv_active_area_is_foreign(3840, 2160, 0, 0, 1000, 1000, false));
+    // Unknown dimensions (0x0) are never treated as foreign.
+    assert!(!dv_active_area_is_foreign(0, 0, 0, 0, 276, 277, false));
+}
+
+#[test]
+fn fit_active_area_clears_foreign_level5_and_latches_for_stream() {
+    let mut area = DvActiveArea::new(1920, 802);
+    let foreign = rpu_with_l5(0, 0, 276, 277);
+    let cleared = fit_active_area(&foreign, &mut area).expect("non-16:9 L5 must be cleared");
+    assert_eq!(&cleared[..2], &[0x7C, 0x01]);
+    let parsed = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(&cleared).unwrap();
+    assert_eq!(dv_rpu_active_area(&parsed), Some((0, 0, 0, 0)));
+    assert!(area.foreign_seen);
+    assert_eq!(area.cleared, 1);
+
+    let zeroed = rpu_with_l5(0, 0, 0, 0);
+    assert_eq!(fit_active_area(&zeroed, &mut area), None);
+}
+
+#[test]
+fn fit_active_area_preserves_valid_16_9_letterbox_until_implausible_frame_latches() {
+    let mut area = DvActiveArea::new(3840, 2160);
+    let valid_bar = rpu_with_l5(0, 0, 276, 277);
+    assert_eq!(fit_active_area(&valid_bar, &mut area), None);
+    assert!(!area.foreign_seen);
+
+    let implausible = rpu_with_l5(0, 0, 1000, 1000);
+    let cleared = fit_active_area(&implausible, &mut area).expect("implausible L5 must clear");
+    let parsed = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(&cleared).unwrap();
+    assert_eq!(dv_rpu_active_area(&parsed), Some((0, 0, 0, 0)));
+    assert!(area.foreign_seen);
+
+    // Once latched, even plausible bars on 16:9 are cleared for the rest of the stream.
+    let cleared_latched = fit_active_area(&valid_bar, &mut area).expect("latched stream clears");
+    let parsed2 =
+        dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(&cleared_latched).unwrap();
+    assert_eq!(dv_rpu_active_area(&parsed2), Some((0, 0, 0, 0)));
+    assert_eq!(area.cleared, 2);
+}
+
+#[test]
+fn fit_active_area_ignores_unparseable_rpu_and_unknown_dimensions() {
+    let mut area = DvActiveArea::new(1920, 802);
+    assert_eq!(fit_active_area(&[0x7C, 0x01, 0x00, 0x00, 0x00], &mut area), None);
+    assert!(!area.foreign_seen);
+
+    let mut unknown = DvActiveArea::new(0, 0);
+    let foreign = rpu_with_l5(0, 0, 276, 277);
+    assert_eq!(fit_active_area(&foreign, &mut unknown), None);
+}
+
+#[test]
+fn packet_to_annexb_clears_foreign_level5_on_passthrough_hevc_and_keeps_valid_16_9() {
+    let vcl = [0x02u8, 0x01, 0xAA];
+    let foreign_rpu = rpu_with_l5(0, 0, 276, 277);
+    let buf = avcc(&[&vcl, &foreign_rpu]);
+
+    // Cropped 1920x802: RPU is rewritten with zeroed L5.
+    let mut area_cropped = DvActiveArea::new(1920, 802);
+    let (_, out_cropped) = to_annexb_dv(&buf, &mut DvP7Conversion::default(), &mut area_cropped);
+    let expected_rpu = fit_active_area(&foreign_rpu, &mut DvActiveArea::new(1920, 802)).unwrap();
+    let mut want_cropped = vec![0, 0, 0, 1, 0x02, 0x01, 0xAA, 0, 0, 0, 1];
+    want_cropped.extend_from_slice(&expected_rpu);
+    assert_eq!(out_cropped, want_cropped);
+    assert_eq!(area_cropped.cleared, 1);
+
+    // 16:9 3840x2160: RPU passes through byte-for-byte untouched.
+    let mut area_full = DvActiveArea::new(3840, 2160);
+    let (_, out_full) = to_annexb_dv(&buf, &mut DvP7Conversion::default(), &mut area_full);
+    let mut want_full = vec![0, 0, 0, 1, 0x02, 0x01, 0xAA, 0, 0, 0, 1];
+    want_full.extend_from_slice(&foreign_rpu);
+    assert_eq!(out_full, want_full);
+    assert_eq!(area_full.cleared, 0);
+}
+
+#[test]
+fn packet_to_annexb_clears_foreign_level5_after_p7_to_p81_conversion() {
+    let vcl = [0x02u8, 0x01, 0xAA];
+    let el_wrapped = [0x7Eu8, 0x01, 0x02, 0x01, 0xBB];
+    let orig_p7 = rpu_fixture_nal(include_bytes!("../../tests/fixtures/dovi-p7-mel-rpu.bin"));
+    let mut p7_rpu = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(&orig_p7).unwrap();
+    p7_rpu.set_active_area_offsets(0, 0, 276, 277).unwrap();
+    let p7_foreign = p7_rpu.write_hevc_unspec62_nalu().unwrap();
+
+    let buf = avcc(&[&vcl, &el_wrapped, &p7_foreign]);
+    let mut p7 = DvP7Conversion::new(true);
+    let mut area = DvActiveArea::new(1920, 802);
+    let (_, out) = to_annexb_dv(&buf, &mut p7, &mut area);
+
+    // VCL + rewritten P8.1 RPU with zeroed L5; EL dropped.
+    assert!(out.starts_with(&[0, 0, 0, 1, 0x02, 0x01, 0xAA, 0, 0, 0, 1, 0x7C, 0x01]));
+    let emitted_rpu = &out[11..];
+    let parsed = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(emitted_rpu).unwrap();
+    assert_eq!(parsed.dovi_profile, 8);
+    assert_eq!(dv_rpu_active_area(&parsed), Some((0, 0, 0, 0)));
+    assert_eq!(p7.el_dropped, 1);
+    assert_eq!(p7.rpu_rewritten, 1);
+    assert_eq!(area.cleared, 1);
+}
+
 // -- AV1: leb128 ----------------------------------------------------------------------
 
 #[test]
@@ -937,7 +1069,7 @@ fn an_annex_b_access_unit_with_no_avcc_record_is_fed_whole() {
     let (param, framing) = unsafe { parse_extradata(std::ptr::null(), 0, false) };
     assert_eq!(framing, NalFraming::AnnexB, "no avcC record: the packets carry start codes");
     let mut out = Vec::new();
-    let key = unsafe { packet_to_annexb(au.as_ptr(), au.len(), framing, false, &mut DvP7Conversion::default(), true, &param, &mut out) };
+    let key = unsafe { packet_to_annexb(au.as_ptr(), au.len(), framing, false, &mut DvP7Conversion::default(), &mut DvActiveArea::default(), true, &param, &mut out) };
     assert!(key.is_key(), "the IDR makes it a keyframe");
     let want: Vec<u8> = [
         &[0u8, 0, 0, 1, 0x09, 0xF0][..],
@@ -966,7 +1098,261 @@ fn the_codec_parameters_name_the_packets_framing() {
     // A bare P-slice behind it is fed whole and is no keyframe.
     let mut out = Vec::new();
     let p = [0u8, 0, 1, 0x41, 0x9A, 0x02];
-    let key = unsafe { packet_to_annexb(p.as_ptr(), p.len(), framing, false, &mut DvP7Conversion::default(), false, &param, &mut out) };
+    let key = unsafe { packet_to_annexb(p.as_ptr(), p.len(), framing, false, &mut DvP7Conversion::default(), &mut DvActiveArea::default(), false, &param, &mut out) };
     assert!(!key.is_key());
     assert_eq!(out, [0, 0, 0, 1, 0x41, 0x9A, 0x02]);
+}
+
+// -- Dolby Vision with no configuration record (RpuOnlyScan, issue #7) ------------------------
+//
+// A remux that dropped the record but kept the RPUs: the scan reports what the RPUs say, once.
+
+use crate::ff::{TRC_HLG, TRC_PQ};
+const TRC_BT709: c_int = 1;
+const LEN4: NalFraming = NalFraming::Length(4);
+
+/// A Profile 8.1 RPU NAL (dovi_tool's own mode-2 output).
+fn p81_rpu() -> Vec<u8> {
+    rpu_fixture_nal(include_bytes!("../../tests/fixtures/dovi-p7-mel-to-81-rpu.bin"))
+}
+
+/// A Profile 5 RPU NAL, built with the crate (no fixture carries one).
+fn p5_rpu() -> Vec<u8> {
+    let config = dolby_vision::rpu::generate::GenerateConfig::default();
+    let nal = dolby_vision::rpu::dovi_rpu::DoviRpu::profile5_config(&config)
+        .unwrap()
+        .write_hevc_unspec62_nalu()
+        .unwrap();
+    let parsed = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(&nal).unwrap();
+    assert_eq!(parsed.dovi_profile, 5, "the premise: the RPU reads as Profile 5");
+    nal
+}
+
+/// A base-layer slice and an RPU, length-prefixed as an MP4/Matroska packet carries them.
+fn packet_with_rpu(rpu: &[u8]) -> Vec<u8> {
+    avcc(&[&[0x02u8, 0x01, 0xAA], rpu])
+}
+
+#[test]
+fn rpus_with_no_record_report_profile_8_over_the_streams_transfer() {
+    let au = packet_with_rpu(&p81_rpu());
+    let mut pq = RpuOnlyScan::new(TRC_PQ);
+    assert_eq!(pq.packet(&au, LEN4), Some(RpuFinding::Found(RpuDovi { profile: 8, bl_compat: 1 })));
+    assert_eq!(pq.packet(&au, LEN4), None, "reported once");
+    assert_eq!(
+        RpuOnlyScan::new(TRC_HLG).packet(&au, LEN4),
+        Some(RpuFinding::Found(RpuDovi { profile: 8, bl_compat: 4 }))
+    );
+    // An SDR transfer cannot be told from a mislabelled stream: nothing is declared, and the
+    // refusal is kept for the log, once.
+    let mut sdr = RpuOnlyScan::new(TRC_BT709);
+    assert_eq!(sdr.packet(&au, LEN4), Some(RpuFinding::Refused { profile: 8, trc: TRC_BT709 }));
+    assert_eq!(sdr.packet(&au, LEN4), None, "the scan ended at the RPU");
+    // A stream with a record, or that is not HEVC, is not scanned at all.
+    let mut none = RpuOnlyScan::NONE;
+    assert_eq!(none.packet(&au, LEN4), None);
+}
+
+#[test]
+fn an_annexb_packet_is_scanned_too() {
+    // MPEG-TS (a Live TV channel, a raw elementary stream) delivers Annex-B packets.
+    let mut au = vec![0u8, 0, 0, 1, 0x02, 0x01, 0xAA, 0, 0, 0, 1];
+    au.extend_from_slice(&p81_rpu());
+    assert_eq!(
+        RpuOnlyScan::new(TRC_PQ).packet(&au, NalFraming::AnnexB),
+        Some(RpuFinding::Found(RpuDovi { profile: 8, bl_compat: 1 }))
+    );
+}
+
+#[test]
+fn a_profile_5_rpu_with_no_record_is_reported_whatever_the_transfer() {
+    let au = packet_with_rpu(&p5_rpu());
+    assert_eq!(
+        RpuOnlyScan::new(2).packet(&au, LEN4),
+        Some(RpuFinding::Found(RpuDovi { profile: 5, bl_compat: 0 }))
+    );
+}
+
+#[test]
+fn an_enhancement_layer_ends_the_scan_with_nothing_reported() {
+    // A Profile 7 RPU maps an enhancement layer: its conversion keys on the record this stream lacks.
+    let p7 = packet_with_rpu(&rpu_fixture_nal(include_bytes!("../../tests/fixtures/dovi-p7-mel-rpu.bin")));
+    assert_eq!(RpuOnlyScan::new(TRC_PQ).packet(&p7, LEN4), None);
+    // An enhancement-layer NAL beside a single-layer RPU rules the stream out as well, for good.
+    let el_wrapped = [0x7Eu8, 0x01, 0xBB];
+    let rpu = p81_rpu();
+    let mut scan = RpuOnlyScan::new(TRC_PQ);
+    assert_eq!(scan.packet(&avcc(&[&[0x02u8, 0x01, 0xAA], &el_wrapped, &rpu]), LEN4), None);
+    assert_eq!(scan.packet(&packet_with_rpu(&rpu), LEN4), None);
+}
+
+#[test]
+fn the_scan_gives_up_after_a_few_packets_without_an_rpu() {
+    let plain = avcc(&[&[0x02u8, 0x01, 0xAA]]);
+    let with = packet_with_rpu(&p81_rpu());
+    let mut late = RpuOnlyScan::new(TRC_PQ);
+    for _ in 0..RPU_SCAN_PACKETS - 1 {
+        assert_eq!(late.packet(&plain, LEN4), None);
+    }
+    assert_eq!(
+        late.packet(&with, LEN4),
+        Some(RpuFinding::Found(RpuDovi { profile: 8, bl_compat: 1 })),
+        "the last packet looked at"
+    );
+    let mut never = RpuOnlyScan::new(TRC_PQ);
+    for _ in 0..RPU_SCAN_PACKETS {
+        assert_eq!(never.packet(&plain, LEN4), None);
+    }
+    assert_eq!(never.packet(&with, LEN4), None, "past the budget nothing is read");
+    // An RPU that does not parse is not reported either.
+    assert_eq!(RpuOnlyScan::new(TRC_PQ).packet(&packet_with_rpu(&[0x7C, 0x01, 0, 0, 0]), LEN4), None);
+}
+
+// -- The transfer from the SPS, where the container leaves it unspecified ---------------------
+//
+// A Matroska remux with no `Colour` element reports `trc=2`, while the HEVC SPS's VUI still says PQ.
+
+/// An MSB-first bit writer for building SPS NALs.
+#[derive(Default)]
+struct BitsOut {
+    bits: Vec<u8>,
+}
+
+impl BitsOut {
+    fn u(&mut self, n: u32, v: u64) -> &mut Self {
+        for i in (0..n).rev() {
+            self.bits.push(if i >= 64 { 0 } else { ((v >> i) & 1) as u8 });
+        }
+        self
+    }
+    fn ue(&mut self, v: u32) -> &mut Self {
+        let x = u64::from(v) + 1;
+        let len = 64 - x.leading_zeros();
+        self.u(len - 1, 0).u(len, x)
+    }
+    fn se(&mut self, v: i32) -> &mut Self {
+        self.ue(if v > 0 { (2 * v - 1) as u32 } else { (-2 * v) as u32 })
+    }
+    /// The NAL: header, RBSP with its trailing bits, emulation prevention applied.
+    fn sps_nal(&mut self) -> Vec<u8> {
+        self.u(1, 1);
+        while self.bits.len() % 8 != 0 {
+            self.bits.push(0);
+        }
+        let rbsp: Vec<u8> = self.bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| a << 1 | b)).collect();
+        let mut nal = vec![33 << 1, 0x01];
+        let mut zeros = 0;
+        for b in rbsp {
+            if zeros >= 2 && b <= 3 {
+                nal.push(3);
+                zeros = 0;
+            }
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            nal.push(b);
+        }
+        nal
+    }
+}
+
+/// An SPS that walks every variable-width part ahead of the VUI: two sub-layers (one with its own
+/// profile and level), a conformance window, an explicit scaling list, PCM, a predicted short-term
+/// reference picture set, long-term pictures and an extended sample aspect ratio. `vui` is
+/// `Some(trc)` for a VUI with a colour description, `None` for none at all.
+fn sps(vui: Option<u8>) -> Vec<u8> {
+    sps_with(vui, 4)
+}
+
+/// [`sps`] with `log2_max_pic_order_cnt_lsb_minus4` given.
+fn sps_with(vui: Option<u8>, log2_max_poc_lsb_minus4: u32) -> Vec<u8> {
+    let mut w = BitsOut::default();
+    w.u(4, 0).u(3, 1).u(1, 1); // vps id, max_sub_layers_minus1 = 1, nesting
+    w.u(2, 0).u(1, 0).u(5, 2).u(32, 0x2000_0000).u(4, 0b1001).u(43, 0).u(1, 0).u(8, 153); // general PTL
+    w.u(1, 1).u(1, 1); // sub-layer 0: profile and level present
+    w.u(2 * 7, 0); // reserved_zero_2bits for i in 1..8
+    w.u(88, 0).u(8, 120); // sub-layer 0's profile, level
+    w.ue(0).ue(1).ue(3840).ue(2160); // sps id, 4:2:0, size
+    w.u(1, 1).ue(0).ue(0).ue(0).ue(40); // conformance window
+    w.ue(2).ue(2).ue(log2_max_poc_lsb_minus4); // 10-bit, log2_max_poc_lsb_minus4
+    w.u(1, 1); // sub_layer_ordering_info_present: both sub-layers
+    for _ in 0..2 {
+        w.ue(4).ue(2).ue(0);
+    }
+    w.ue(0).ue(3).ue(0).ue(3).ue(1).ue(1);
+    w.u(1, 1).u(1, 1); // scaling_list_enabled, sps_scaling_list_data_present
+    for size_id in 0..4u32 {
+        let step = if size_id == 3 { 3 } else { 1 };
+        for matrix in (0..6).step_by(step) {
+            if matrix % 2 == 0 {
+                w.u(1, 0).ue(0);
+            } else {
+                w.u(1, 1);
+                if size_id > 1 {
+                    w.se(-3);
+                }
+                for k in 0..64.min(1u32 << (4 + (size_id << 1))) {
+                    w.se(if k % 3 == 0 { 2 } else { -1 });
+                }
+            }
+        }
+    }
+    w.u(1, 1).u(1, 1); // amp, sao
+    w.u(1, 1).u(4, 7).u(4, 7).ue(0).ue(1).u(1, 0); // pcm
+    w.ue(2); // two short-term sets
+    w.ue(2).ue(1).ue(0).u(1, 1).ue(1).u(1, 1).ue(0).u(1, 0); // set 0: 2 negative, 1 positive
+    w.u(1, 1).u(1, 0).ue(0); // set 1: predicted from set 0
+    for j in 0..=3 {
+        if j % 2 == 0 {
+            w.u(1, 1);
+        } else {
+            w.u(1, 0).u(1, 1);
+        }
+    }
+    let lsb = log2_max_poc_lsb_minus4 + 4;
+    w.u(1, 1).ue(2).u(lsb, 0x55).u(1, 1).u(lsb, 0xAA).u(1, 0); // two long-term pictures
+    w.u(1, 1).u(1, 1); // temporal mvp, strong intra smoothing
+    match vui {
+        None => {
+            w.u(1, 0);
+        }
+        Some(trc) => {
+            w.u(1, 1);
+            w.u(1, 1).u(8, 255).u(16, 1).u(16, 1); // aspect ratio: extended
+            w.u(1, 1).u(1, 0); // overscan
+            w.u(1, 1).u(3, 5).u(1, 0).u(1, 1).u(8, 9).u(8, u64::from(trc)).u(8, 9);
+            w.u(7, 0); // rest of the VUI: absent
+        }
+    }
+    w.u(2, 0); // sps_extension
+    w.sps_nal()
+}
+
+#[test]
+fn the_sps_vui_says_the_transfer() {
+    let pq = sps(Some(16));
+    assert!(pq.windows(3).any(|w| w == [0, 0, 3]), "the premise: the SPS carries emulation prevention");
+    assert_eq!(hevc_sps_transfer(&pq), Some(TRC_PQ));
+    assert_eq!(hevc_sps_transfer(&sps(Some(18))), Some(TRC_HLG));
+    assert_eq!(hevc_sps_transfer(&sps(None)), None, "no VUI");
+    assert_eq!(hevc_sps_transfer(&[0x02, 0x01, 0xAA]), None, "not an SPS");
+    assert_eq!(hevc_sps_transfer(&pq[..pq.len() / 2]), None, "a truncated SPS");
+    // H.265 bounds log2_max_pic_order_cnt_lsb_minus4 to 0..=12: past it the SPS is corrupt.
+    assert_eq!(hevc_sps_transfer(&sps_with(Some(16), 12)), Some(TRC_PQ));
+    assert_eq!(hevc_sps_transfer(&sps_with(Some(16), 13)), None, "an out-of-range POC length");
+}
+
+#[test]
+fn an_unspecified_container_transfer_is_taken_from_the_sps() {
+    let mut blob = Vec::new();
+    for nal in [vec![0x40, 0x01, 0x0C], sps(Some(16)), vec![0x44, 0x01, 0xC0]] {
+        blob.extend_from_slice(&[0, 0, 0, 1]);
+        blob.extend_from_slice(&nal);
+    }
+    assert_eq!(stream_transfer(2, &blob), (TRC_PQ, true));
+    assert_eq!(stream_transfer(0, &blob), (TRC_PQ, true));
+    // A container that states the transfer keeps it, whatever the SPS says.
+    assert_eq!(stream_transfer(TRC_HLG, &blob), (TRC_HLG, false));
+    // With no SPS to say it, it stays unspecified, and a Profile 8 RPU is refused for it.
+    assert_eq!(stream_transfer(2, &[]), (2, false));
+    let au = packet_with_rpu(&p81_rpu());
+    assert_eq!(RpuOnlyScan::new(2).packet(&au, LEN4), Some(RpuFinding::Refused { profile: 8, trc: 2 }));
 }

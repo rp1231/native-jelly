@@ -540,6 +540,14 @@
     "value": "Force Direct Play could not use the original stream; automatic fallback is disabled",
     "description": "panel forced_playback"
   },
+  "widgets.failure.direct_play_disabled": {
+    "value": "Playback failed — Direct Play is disabled",
+    "description": "failure direct_play_disabled"
+  },
+  "widgets.panel.direct_play_disabled": {
+    "value": "Direct Play is disabled; this original-only stream requires Auto",
+    "description": "panel direct_play_disabled"
+  },
   "widgets.reason.forced_playback": {
     "value": "Force Direct Play could not play this stream",
     "description": "reason forced_playback"
@@ -768,6 +776,42 @@
   "widgets.verdict.server_refused": {
     "value": "The server refused to play this item.",
     "description": "Playback failure detail: the Jellyfin server refused for a reason this app does not recognise."
+  },
+  "widgets.verdict.declined_setting": {
+    "value": "Direct Play is set to Disabled, and the server can’t convert this file. Set Direct Play to Auto to play it as it is.",
+    "description": "Playback failure detail: the Direct Play setting is Disabled, so this app did not play the original file, and the Jellyfin server offered no conversion either. Names the setting the viewer can change."
+  },
+  "widgets.verdict.declined_connection": {
+    "value": "The connection to the server is relayed, so the original file isn’t played over it, and the server can’t convert it.",
+    "description": "Playback failure detail: this app does not play the original file over a relayed connection, and the Jellyfin server offered no conversion either."
+  },
+  "widgets.verdict.declined_quality": {
+    "value": "The selected quality rules out playing the original file, and the server can’t convert it. Choose Original quality to play it as it is.",
+    "description": "Playback failure detail: the viewer's quality choice kept this app from playing the original file, and the Jellyfin server offered no conversion either. Original is the quality picker's name for the unconverted file."
+  },
+  "widgets.verdict.declined_container": {
+    "value": "This TV can’t play this file’s container as it is, and the server can’t convert it.",
+    "description": "Playback failure detail: this television cannot play the file's container format directly, and the Jellyfin server offered no conversion either."
+  },
+  "widgets.verdict.declined_video": {
+    "value": "This TV can’t play this video as it is, and the server can’t convert it.",
+    "description": "Playback failure detail: this television cannot decode or display the file's video directly, and the Jellyfin server offered no conversion either."
+  },
+  "widgets.verdict.declined_audio": {
+    "value": "This TV can’t play this file’s audio as it is, and the server can’t convert it.",
+    "description": "Playback failure detail: this television cannot decode the file's audio directly, and the Jellyfin server offered no conversion either."
+  },
+  "widgets.failure.declined": {
+    "value": "Playback failed — the original can’t play here, and the server can’t convert it",
+    "description": "Player error caption when this app did not play the original file (a setting, the connection or this TV's capabilities) and the Jellyfin server offered no conversion. Not only a server fault."
+  },
+  "widgets.reason.declined": {
+    "value": "The original can’t play here, and the server can’t convert it",
+    "description": "Explanation beneath the playback-failed heading when this app did not play the original file and the server offered no conversion."
+  },
+  "widgets.panel.declined": {
+    "value": "the app declined direct play and the server offered no conversion",
+    "description": "Player diagnostic reason: this app's own gate declined direct play, then the server answered with no conversion."
   },
   "widgets.quality.original": {
     "value": "Original",

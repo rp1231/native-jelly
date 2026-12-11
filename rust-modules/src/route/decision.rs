@@ -133,8 +133,9 @@ pub(crate) struct PlaybackSession {
     /// The PRE-FLIGHT refusal for the last resolve, or None.
     ///
     /// `Some(_)` means this playback never got a URL, decided BEFORE a byte of video moved: the
-    /// server refused (`PlayVerdict::Server`, a typed `PlaybackInfo` refusal) or
-    /// the app's own Direct Play policy did. The read-out words it from the catalog.
+    /// server refused (`PlayVerdict::Server`, a typed `PlaybackInfo` refusal), the app's own
+    /// Direct Play policy did, or the app declined direct play and the server then had no
+    /// conversion (`PlayVerdict::Declined`). The read-out words it from the catalog.
     ///
     /// [`apply_plan`] installs it and [`request_play`] retires it, so it always describes the item
     /// the player is showing.
@@ -335,12 +336,17 @@ pub(crate) struct PlaybackSession {
     /// Capability and presentation frozen when `stream_dovi` entered this physical route. An
     /// audio switch, reload, Original recovery and rollback all copy this beside the raw record.
     stream_dv_decision: crate::metadata::DvDecision,
-    /// The FILE's own Dolby Vision record and the declaration it would make as a direct play,
-    /// frozen at the resolve whatever route was taken. `stream_dovi` above is what is being fed;
-    /// a rebuild that copies the video (an audio switch, Original recovery) hands this on again
-    /// instead of losing it with the first conversion.
+    /// The FILE's own Dolby Vision record and the declaration it would make as a direct play, set
+    /// at the resolve whatever route was taken. `stream_dovi` above is what is being fed; a rebuild
+    /// that copies the video (an audio switch, Original recovery) hands this on again instead of
+    /// losing it with the first conversion, and [`is_no_video_copy`] reads it. Not frozen:
+    /// [`declare_rpu_dovi`] adopts a record found in the RPUs where none was set.
     src_dovi: crate::metadata::Dovi,
     src_dv_decision: crate::metadata::DvDecision,
+    /// Whether this play may still declare the Dolby Vision the demuxer finds in the RPUs of a stream
+    /// with no configuration record ([`declare_rpu_dovi`]). Set at the resolve and, like `src_dovi`,
+    /// kept outside [`AppliedRouteProjection`], so a rollback can never re-open it.
+    rpu_dv: RpuDv,
     /// The file's own video frame rate (0 = unknown), frozen beside `src_dovi` for the same reason:
     /// `stream_fps` is what the Load declares for the stream now playing, and a route rebuilt
     /// mid-play needs the file's rate again (`plan::copied_video_fps`).
@@ -482,6 +488,7 @@ impl PlaybackSession {
         stream_dv_decision: crate::metadata::DvDecision::NONE,
         src_dovi: crate::metadata::Dovi::NONE,
         src_dv_decision: crate::metadata::DvDecision::NONE,
+        rpu_dv: RpuDv::Closed,
         src_fps: 0.0,
         stream_immersive: false,
         title: [0; 128],
@@ -562,6 +569,7 @@ impl PlaybackSession {
             stream_dv_decision,
             src_dovi,
             src_dv_decision,
+            rpu_dv,
             src_fps,
             stream_immersive,
             title,
@@ -623,6 +631,7 @@ impl PlaybackSession {
             stream_dv_decision: *stream_dv_decision,
             src_dovi: *src_dovi,
             src_dv_decision: *src_dv_decision,
+            rpu_dv: *rpu_dv,
             src_fps: *src_fps,
             stream_immersive: *stream_immersive,
             title: *title,
@@ -4361,14 +4370,21 @@ pub(crate) fn play_resolution_failed(ps: &PlaybackSession) -> bool {
 /// caption, the read-out itself, and the diagnostics panel when it is open), and every one of them
 /// only reads it. The borrow lives until the next main-thread write, which is `apply_plan` or
 /// `request_play` — neither of which can run inside a frame's draw.
+pub(crate) fn cur_verdict(ps: &PlaybackSession) -> Option<&PlayVerdict> {
+    ps.play_verdict.as_ref()
+}
+#[cfg(test)]
 pub(crate) fn play_verdict(ps: &PlaybackSession) -> Option<&str> {
     ps.play_verdict.as_ref().map(PlayVerdict::text)
 }
 /// Did the SERVER refuse this playback (`PlaybackInfo` answered with no way to serve it)? `false`
 /// for the app's own refusals (Direct Play off, Force Direct Play), where the server was never
-/// asked to decide. The sentence is [`play_verdict`], and it never reaches a report. MAIN THREAD.
+/// asked to decide. `true` for [`PlayVerdict::Declined`]: the app declined direct play, but the
+/// server was then asked for a conversion and offered none — the read-out names the app's reason,
+/// the report still records the server's answer. The sentence is [`play_verdict`], and it never
+/// reaches a report. MAIN THREAD.
 pub(crate) fn server_refused(ps: &PlaybackSession) -> bool {
-    matches!(ps.play_verdict, Some(PlayVerdict::Server(_)))
+    matches!(ps.play_verdict, Some(PlayVerdict::Server(_) | PlayVerdict::Declined(_)))
 }
 pub(crate) fn engine_failure(ps: &PlaybackSession) -> Option<crate::player::RuntimeFailure> {
     ps.engine_failure
@@ -4451,6 +4467,17 @@ pub(crate) fn install_transcode_for_test(ps: &mut PlaybackSession, remux: bool, 
     } else {
         crate::catalog::TranscodeDelivery::ProgressiveMkv
     };
+}
+#[cfg(test)]
+pub(crate) fn mark_auto_original_watched_for_test(ps: &mut PlaybackSession, watched: bool) {
+    ps.cur_auto_original_watched = watched;
+}
+#[cfg(test)]
+pub(crate) fn mark_fixed_quality_ceiling_for_test(
+    ps: &mut PlaybackSession,
+    ceiling: Option<crate::catalog::Ceiling>,
+) {
+    ps.cur_contract.ceiling = ceiling;
 }
 /// Test-only: state how the installed conversion delivers its subtitle, as a negotiation would.
 #[cfg(test)]
@@ -4690,6 +4717,7 @@ pub(crate) fn withdraw_dv_presentation(ps: &mut PlaybackSession, why: &str) -> b
     }
     let off = dv_off_decision(ps);
     ps.stream_dv_decision = off;
+    ps.rpu_dv = RpuDv::Closed;
     if ps.src_dv_decision.presentation.declared().is_some() {
         ps.src_dv_decision = dv_off_decision_for(ps.src_dv_decision.capability, ps.src_dovi, &ps.src_vcodec);
     }
@@ -4702,6 +4730,152 @@ pub(crate) fn withdraw_dv_presentation(ps: &mut PlaybackSession, why: &str) -> b
         off.presentation.label(),
     ));
     true
+}
+
+/// Whether a play may still declare the Dolby Vision the demuxer finds in the RPUs of a stream
+/// whose file has no configuration record ([`declare_rpu_dovi`], issue #7). Set once per play at the
+/// resolve and moved only forward, so the report every Load of the stream repeats is answered at
+/// most once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RpuDv {
+    /// Not declared yet, with the profile's Dolby Vision setting frozen at the resolve: a file the
+    /// server reported no record for.
+    Open { mode: crate::catalog::session::DolbyVisionMode },
+    /// Declared from the RPUs.
+    Declared,
+    /// Nothing to declare: the file has a record, the route declined (Dolby Vision Off, a set
+    /// without confirmed support), the declaration was withdrawn, or no resolve planned the play
+    /// (a declared URL).
+    #[default]
+    Closed,
+}
+
+/// Declare the Dolby Vision the demuxer found in the RPUs of a stream the server reported none for
+/// (`Shared::rpu_dovi`: a remux that dropped the configuration record but kept the RPUs), for the
+/// rest of this play, as if the server had reported it: the record and the decision the setting
+/// frozen at the resolve makes of it ([`super::frozen_dv_decision`]) with the capability the route
+/// froze. Returns whether the installed route now declares a node, which the pump answers with one
+/// reload.
+///
+/// Direct play only: a server conversion's stream begins at its offset, so the reload's seek would
+/// land wrong, and a rebuild re-derives its declaration from the copy ([`super::copied_video_dv`]).
+/// A report on a conversion changes nothing and leaves the play open, so a later return to direct
+/// play declares. A decline (Dolby Vision Off, no confirmed support) closes it.
+///
+/// The file's own declaration and the stored Auto Original candidate follow when they carry no record
+/// either, so a trip to HLS and back to Original keeps the node, as [`withdraw_dv_presentation`]
+/// keeps it off. The adopted record also makes a Profile 5 forbid a video copy from then on
+/// ([`is_no_video_copy`]), as for a Profile 5 with a record.
+pub(crate) fn declare_rpu_dovi(ps: &mut PlaybackSession, rpu: crate::ff::RpuDovi) -> bool {
+    let RpuDv::Open { mode } = ps.rpu_dv else {
+        return false;
+    };
+    if is_transcoding(ps) {
+        return false;
+    }
+    let dovi = crate::metadata::Dovi {
+        present: true,
+        profile: rpu.profile.into(),
+        bl_compat: rpu.bl_compat.into(),
+        bl_present: true,
+        rpu_present: true,
+        ..crate::metadata::Dovi::NONE
+    };
+    let decision = super::frozen_dv_decision(mode, ps.stream_dv_decision.capability, dovi, &ps.stream_vcodec);
+    if decision.presentation.declared().is_none() {
+        ps.rpu_dv = RpuDv::Closed;
+        crate::player::log(&format!(
+            "dv: P{} bl_compat={} found in the RPUs not declared: capability={} presentation={}",
+            rpu.profile,
+            rpu.bl_compat,
+            decision.capability.label(),
+            decision.presentation.label(),
+        ));
+        return false;
+    }
+    ps.rpu_dv = RpuDv::Declared;
+    ps.stream_dovi = dovi;
+    ps.stream_dv_decision = decision;
+    // The record replaces silence only: a slot that carries one keeps it.
+    let adopt = |slot: &mut crate::metadata::Dovi, decided: &mut crate::metadata::DvDecision, vcodec: &str| {
+        if !slot.present {
+            *slot = dovi;
+            *decided = super::frozen_dv_decision(mode, decided.capability, dovi, vcodec);
+        }
+    };
+    adopt(&mut ps.src_dovi, &mut ps.src_dv_decision, &ps.src_vcodec);
+    if let Some(c) = ps.auto_original.as_mut() {
+        adopt(&mut c.dovi, &mut c.dv_decision, &c.vcodec);
+    }
+    crate::player::log(&format!(
+        "dv: capability={} presentation={} (P{} bl_compat={} found in the RPUs; the container has no record)",
+        decision.capability.label(),
+        decision.presentation.label(),
+        rpu.profile,
+        rpu.bl_compat,
+    ));
+    true
+}
+
+/// Whether the play may still declare the Dolby Vision in a stream's RPUs ([`declare_rpu_dovi`]):
+/// a field read, so the pump asks it before anything that takes a lock.
+pub(crate) fn rpu_dovi_open(ps: &PlaybackSession) -> bool {
+    matches!(ps.rpu_dv, RpuDv::Open { .. })
+}
+
+/// Open the play to a declaration from the RPUs with `mode` frozen, as the resolve does for a file
+/// with no record (tests).
+#[cfg(test)]
+pub(crate) fn open_rpu_dovi_for_test(ps: &mut PlaybackSession, mode: crate::catalog::session::DolbyVisionMode) {
+    ps.rpu_dv = RpuDv::Open { mode };
+}
+
+/// Plant the file's own record and declaration, as the resolve of a direct play sets them: the
+/// file's codec is the installed stream's (tests).
+#[cfg(test)]
+pub(crate) fn set_source_declaration_for_test(
+    ps: &mut PlaybackSession,
+    dovi: crate::metadata::Dovi,
+    decision: crate::metadata::DvDecision,
+) {
+    ps.src_vcodec = ps.stream_vcodec.clone();
+    ps.src_dovi = dovi;
+    ps.src_dv_decision = decision;
+}
+
+/// The file's own record and declaration (tests).
+#[cfg(test)]
+pub(crate) fn source_dv_for_test(ps: &PlaybackSession) -> (crate::metadata::Dovi, crate::metadata::DvDecision) {
+    (ps.src_dovi, ps.src_dv_decision)
+}
+
+/// Store a direct Auto Original candidate for the installed stream carrying `dovi` and `decision`
+/// (tests).
+#[cfg(test)]
+pub(crate) fn set_auto_original_dv_for_test(
+    ps: &mut PlaybackSession,
+    dovi: crate::metadata::Dovi,
+    decision: crate::metadata::DvDecision,
+) {
+    ps.auto_original = Some(AutoOriginalCandidate {
+        url: "http://127.0.0.1/original".into(),
+        probe_part: String::new(),
+        direct: true,
+        vcodec: ps.stream_vcodec.clone(),
+        fps: ps.stream_fps,
+        dovi,
+        dv_decision: decision,
+        audio: None,
+        subtitle_ordinal: None,
+    });
+}
+
+/// The stored Auto Original candidate's record and declaration (tests).
+#[cfg(test)]
+pub(crate) fn auto_original_dv_for_test(
+    ps: &PlaybackSession,
+) -> Option<(crate::metadata::Dovi, crate::metadata::DvDecision)> {
+    ps.auto_original.as_ref().map(|c| (c.dovi, c.dv_decision))
 }
 
 /// A re-encoded server output (an HLS rung) carries no client-frozen source declaration.
@@ -4829,14 +5003,12 @@ fn set_stream_declaration_with_capability(
     immersive: bool,
     capability: nj_platform::devcaps::dv::DvCapability,
 ) -> bool {
-    let decision = crate::metadata::DvDecision {
+    let decision = super::frozen_dv_decision(
+        dolby_vision_mode(),
         capability,
-        presentation: dovi.presentation_for_codec(
-            !crate::metadata::dv_withheld(),
-            capability,
-            vc,
-        ),
-    };
+        dovi,
+        vc,
+    );
     if decision.presentation.refusal().is_some() {
         crate::player::log(&format!(
             "playurl: refusing Dolby Vision declaration capability={} presentation={}",
@@ -4916,9 +5088,12 @@ pub(crate) fn cur_enhancement_label(ps: &PlaybackSession) -> Option<&'static str
     }
 }
 /// Did this playback forbid the server a video stream COPY? Read by the seek and audio-switch
-/// rebuilds so the constraint survives them — see [`PlaybackSession::cur_contract`].
-fn is_no_video_copy(ps: &PlaybackSession) -> bool {
-    ps.cur_contract.no_video_copy
+/// rebuilds so the constraint survives them — see [`PlaybackSession::cur_contract`]. A source whose
+/// base layer is unusable (`src_dovi`: Dolby Vision Profile 5, including one [`declare_rpu_dovi`]
+/// found in the RPUs) forbids it whatever the contract says, since a direct play's contract allows
+/// a copy.
+pub(super) fn is_no_video_copy(ps: &PlaybackSession) -> bool {
+    ps.cur_contract.no_video_copy || ps.src_dovi.base_layer_unusable()
 }
 /// The quality ceiling THIS playback was resolved under — read by the two query rebuilds
 /// ([`transcode_seek`], [`retranscode`]) so a rung picked mid-film cannot reshape the encode
@@ -4938,6 +5113,12 @@ pub(crate) fn is_segmented_hls(ps: &PlaybackSession) -> bool {
         cur_delivery(ps),
         crate::catalog::TranscodeDelivery::FixedHls { .. }
     )
+}
+/// Whether the live route is a progressive (direct-play or remux) Original stream that should
+/// pause and show Buffering on starvation, excluding Auto's Original supervisor so the hold
+/// cannot block Auto's Original -> HLS switch.
+pub(crate) fn is_progressive_original(ps: &PlaybackSession) -> bool {
+    !is_segmented_hls(ps) && cur_ceiling(ps).is_none() && !ps.cur_auto_original_watched
 }
 pub(crate) fn source_vcodec(ps: &PlaybackSession) -> String {
     ps.src_vcodec.clone()
@@ -5754,6 +5935,13 @@ pub(crate) fn select_subtitle_position(position: SubtitlePosition, reply: Option
 pub(crate) fn forced_direct_play(ps: &PlaybackSession) -> bool {
     ps.direct_play_mode == DirectPlayMode::Forced
 }
+pub(crate) fn direct_play_disabled(ps: &PlaybackSession) -> bool {
+    ps.direct_play_mode == DirectPlayMode::Disabled
+        || matches!(
+            ps.play_verdict,
+            Some(PlayVerdict::DirectPlayDisabled | PlayVerdict::Declined(DirectPlayDecline::Setting))
+        )
+}
 
 pub(crate) fn audio_track_direct_plays(ps: &PlaybackSession, codec: &str, channels: i64) -> bool {
     audio_direct_plays_with(&attempt_caps(ps), ps.direct_play_mode, codec, channels)
@@ -6209,8 +6397,8 @@ impl ResolveEnv {
             start_ns: 0,
             audio_enhancements: crate::player::audio_enhancements(),
             caps: crate::catalog::capabilities::start_caps(),
-            #[cfg(test)]
-            dv_capability: None,
+            dolby_vision_mode: dolby_vision_mode(),
+            dv_capability: nj_platform::devcaps::dv::capability(),
         }
     }
 }
@@ -6230,14 +6418,13 @@ fn playback_preview_with_capability(
         Some(ep) => (ep.part.as_str(), ep.vcodec.as_str()),
         None => (d.part.as_str(), d.vcodec.as_str()),
     };
-    let presentation = match capability {
-        Some(capability) => d.dovi.presentation_for_codec(
-            !crate::metadata::dv_withheld(),
-            capability,
-            vcodec,
-        ),
-        None => d.dovi.presentation_now(vcodec),
-    };
+    let presentation = super::frozen_dv_decision(
+        dolby_vision_mode(),
+        capability.unwrap_or_else(nj_platform::devcaps::dv::capability),
+        d.dovi,
+        vcodec,
+    )
+    .presentation;
     let mode = direct_play_mode();
     // An audio track the viewer chose on this page is the only one Play may carry
     // (`ResolveEnv::audio_explicit`), so the answer is about that track alone.
@@ -7258,6 +7445,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             stream_dv_decision: plan.dv_decision,
             src_dovi: plan.src_dovi,
             src_dv_decision: plan.src_dv_decision,
+            rpu_dv: plan.rpu_dv,
             src_fps: plan.src_fps,
             stream_immersive: plan.immersive,
             title,
@@ -7824,6 +8012,11 @@ pub(crate) fn feed_native_audio_for_test(ps: &mut PlaybackSession, codec: &str, 
     ps.cur_audio = Some(CarriedAudio::from_stream(&crate::metadata::Stream {
         codec: codec.into(), channels, ..Default::default()
     }, 0));
+}
+
+#[cfg(all(test, feature = "hostsim"))]
+pub(crate) fn force_direct_play_for_test(ps: &mut PlaybackSession) {
+    ps.direct_play_mode = DirectPlayMode::Forced;
 }
 
 /// Hand a pre-picture failure to this request's recovery.
@@ -9312,6 +9505,27 @@ pub(crate) fn set_instant_dpad_seeking(value: InstantDpadSeeking) -> bool {
     saved
 }
 
+/// The ACTIVE profile's Dolby Vision choice (issue #3) — what a play attempt freezes and what the
+/// preview shows. Per profile, so it is read from the session's cached snapshot ([`peek`], no
+/// IO) under [`current_profile_key`] rather than cached here: a profile switch then answers the
+/// new profile's value with nothing to republish, as pins and library sorts do.
+///
+/// [`peek`]: crate::catalog::session::peek
+/// [`current_profile_key`]: crate::catalog::session::current_profile_key
+pub(crate) fn dolby_vision_mode() -> DolbyVisionMode {
+    crate::catalog::session::peek()
+        .dolby_vision_mode_for(&crate::catalog::session::current_profile_key())
+}
+/// Record the active profile's choice; `true` once it is durable.
+pub(crate) fn set_dolby_vision_mode(value: DolbyVisionMode) -> bool {
+    let user = crate::catalog::session::current_profile_key();
+    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_dolby_vision_mode_for(&user, value)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { nj_machine::idle::invalidate(); }
+    saved
+}
+
 /// Cached after durable storage; no session IO occurs on the input/frame path.
 static EPISODE_NAVIGATION: AtomicU8 = AtomicU8::new(1);
 pub(crate) fn episode_navigation() -> EpisodeNavigation { EpisodeNavigation::from_index(EPISODE_NAVIGATION.load(Ordering::Relaxed)) }
@@ -9423,6 +9637,60 @@ mod playback_navigation_settings_tests {
         assert_eq!(instant_dpad_seeking(), InstantDpadSeeking::On);
         assert_eq!(episode_navigation(), EpisodeNavigation::Off);
     }
+
+    #[test]
+    fn dolby_vision_mode_gates_preview_and_stream_declaration() {
+        let _g = nj_base::testlock::serial();
+        let _session = crate::catalog::session::TempSession::new("dv-mode-gate");
+
+        assert!(set_dolby_vision_mode(DolbyVisionMode::Off));
+        assert_eq!(dolby_vision_mode(), DolbyVisionMode::Off);
+        let profile = crate::catalog::session::current_profile_key();
+        assert_eq!(crate::catalog::session::load().dolby_vision_mode_for(&profile), DolbyVisionMode::Off);
+
+        let p8 = crate::metadata::Dovi { present: true, profile: 8, bl_compat: 1, ..crate::metadata::Dovi::NONE };
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        assert!(set_stream_declaration_for_test(
+            &mut ps, "hevc", "eac3", 23.976, p8, false, nj_platform::devcaps::dv::DvCapability::Supported,
+        ));
+        assert_eq!(ps.stream_dv_decision.capability, nj_platform::devcaps::dv::DvCapability::Supported);
+        assert_eq!(ps.stream_dv_decision.presentation, crate::metadata::DvPresentation::NotDv);
+
+        let p5 = crate::metadata::Dovi { present: true, profile: 5, bl_compat: 0, ..crate::metadata::Dovi::NONE };
+        assert!(!set_stream_declaration_for_test(
+            &mut ps, "hevc", "eac3", 23.976, p5, false, nj_platform::devcaps::dv::DvCapability::Supported,
+        ));
+    }
+
+    /// Issue #3: the setting is the ACTIVE profile's. Off on one profile leaves another on Auto,
+    /// and what a play attempt freezes follows whoever is watching now — including after a switch
+    /// back — and each profile's choice is what the stored session says.
+    #[test]
+    fn dolby_vision_mode_follows_the_active_profile() {
+        let _g = nj_base::testlock::serial();
+        let session = crate::catalog::session::TempSession::new("dv-mode-per-profile");
+        let p5 = crate::metadata::Dovi { present: true, profile: 5, bl_compat: 0, ..crate::metadata::Dovi::NONE };
+        let declares = || set_stream_declaration_for_test(&mut { crate::route::PlaybackSession::IDLE }, "hevc", "eac3",
+            23.976, p5, false, nj_platform::devcaps::dv::DvCapability::Supported);
+
+        session.watching("u-a");
+        assert!(set_dolby_vision_mode(DolbyVisionMode::Off));
+        assert_eq!(dolby_vision_mode(), DolbyVisionMode::Off);
+        assert!(!declares(), "A's Off withholds the declaration");
+
+        session.watching("u-b");
+        assert_eq!(dolby_vision_mode(), DolbyVisionMode::Auto, "B never chose: Auto");
+        assert!(declares(), "B's play attempt still declares Dolby Vision");
+        assert!(set_dolby_vision_mode(DolbyVisionMode::Off));
+        assert!(set_dolby_vision_mode(DolbyVisionMode::Auto));
+
+        session.watching("u-a");
+        assert_eq!(dolby_vision_mode(), DolbyVisionMode::Off, "switching back answers A's value");
+
+        let stored = crate::catalog::session::load();
+        assert_eq!(stored.dolby_vision_mode_for("u-a"), DolbyVisionMode::Off);
+        assert_eq!(stored.dolby_vision_mode_for("u-b"), DolbyVisionMode::Auto);
+    }
 }
 
 #[cfg(test)]
@@ -9448,5 +9716,22 @@ mod implied_part_tests {
         assert_eq!(implied_part(&show), None, "a show is opened, never played as a file");
         let unknown = PmsMovie { kind: 3, rk: "999".into(), ..Default::default() };
         assert_eq!(implied_part(&unknown), None, "a key this process never listed implies nothing");
+    }
+
+    #[test]
+    fn is_progressive_original_excludes_hls_fixed_ceilings_and_auto_original_watch() {
+        let mut ps = PlaybackSession::IDLE;
+        assert!(is_progressive_original(&ps));
+
+        mark_auto_original_watched_for_test(&mut ps, true);
+        assert!(!is_progressive_original(&ps), "Auto Original supervisor is excluded");
+
+        mark_auto_original_watched_for_test(&mut ps, false);
+        mark_fixed_quality_ceiling_for_test(&mut ps, Some(crate::abr::Rung::P1080High.ceiling()));
+        assert!(!is_progressive_original(&ps), "fixed quality ceiling is excluded");
+
+        mark_fixed_quality_ceiling_for_test(&mut ps, None);
+        install_transcode_for_test(&mut ps, false, true);
+        assert!(!is_progressive_original(&ps), "segmented HLS is excluded");
     }
 }

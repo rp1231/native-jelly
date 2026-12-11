@@ -270,9 +270,15 @@ resume percentages, `docs/jf-spikes.md`).
 | `ErrorCode: RateLimitExceeded` | `Refused(RateLimitExceeded)` | `server_rate_limited` |
 | any other `ErrorCode` | `Refused(Unrecognized(code))` | `server_refused` |
 | no media source | `Refused(NoMediaSource)` | `server_no_media_source` |
-| neither direct play nor `TranscodingUrl` | `Refused(NoDeliveryMethod)` | `server_no_delivery` |
+| neither direct play nor `TranscodingUrl`, after the app offered direct play | `Refused(NoDeliveryMethod)` | `server_no_delivery` |
+| neither, after the app's own gate declined direct play | `Refused(NoDeliveryMethod)` | `declined_*`: the setting, the relay link, the quality rung, or this TV's container/video/audio, each with the server's want of a conversion |
 | transport failure, unknown item, malformed body | `Unreachable` | the existing network failure read-out |
 | Force Direct Play could not play the original | — | `forced_*` (unchanged) |
+
+`build_stream` decides the `declined_*` row (`route::plan::direct_play_decline`, `PlayVerdict::Declined`):
+only `NoDeliveryMethod` is re-attributed, only when direct play was not offered, and only to a gate
+that actually refused. A Disabled setting reads as a playback-policy failure that offers *Play
+automatically*; the others keep the `decision_refused` kind under an app-worded caption.
 
 The technical code goes to the event log (`jf: playbackinfo refused item=… code=…`); the failure
 report sends neither the code nor any server text.

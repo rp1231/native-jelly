@@ -3052,6 +3052,12 @@ pub(crate) fn try_prime(mt: &MainThread, eng: &mut Engine) {
     } else {
         playable_vbuf >= observed_runway_ns
     };
+    let vq = crate::aq::queue_ptr(eng.aq_video.as_ref());
+    let aq = crate::aq::queue_ptr(eng.aq_audio.as_ref());
+    let producer_done = crate::aq::aq_producer_done(vq);
+    let queue_at_cap = |q: *mut crate::aq::AuQueue| {
+        !q.is_null() && crate::aq::aq_bytes(q) >= crate::aq::aq_cap(q)
+    };
     let boundary_ready = match prime_kind {
         HlsPrimeKind::Rebuffer => {
             let playable = if audio_expected {
@@ -3061,9 +3067,21 @@ pub(crate) fn try_prime(mt: &MainThread, eng: &mut Engine) {
             };
             recovery.ready(playable)
         }
+        HlsPrimeKind::ProgressiveRebuffer => {
+            producer_done || queue_at_cap(vq) || queue_at_cap(aq)
+        }
         HlsPrimeKind::Fresh | HlsPrimeKind::Resume => balanced_runway_ready,
     };
-    if decoder_ready && boundary_ready && TX.feed_allowed() {
+    // A progressive hold's release is its whole certificate, and it does not wait for the decoder
+    // prime: at the end of the stream nothing more will arrive, and with a queue at its byte cap the
+    // demuxer is parked behind a sink that answers BufferFull, so the accepted depth that
+    // `decoder_ready` measures cannot grow either. Waiting for it there holds the clock for good.
+    let ready = match prime_kind {
+        HlsPrimeKind::ProgressiveRebuffer => boundary_ready,
+        _ => decoder_ready && boundary_ready,
+    };
+    if ready && TX.feed_allowed()
+    {
         let Some((play_token, recovery)) =
             SHARED.reserve_hls_prime_play(prime_kind, candidate_generation, recovery)
         else {
@@ -3091,6 +3109,14 @@ pub(crate) fn try_prime(mt: &MainThread, eng: &mut Engine) {
                         recovery.completed,
                         recovery.debt_us / 1_000,
                         recovery.runway_us / 1_000,
+                    ));
+                } else if prime_kind == HlsPrimeKind::ProgressiveRebuffer {
+                    log(&format!(
+                        "primed: progressive v={}ms a={}ms qv={}B done={} -> Play",
+                        playable_vbuf / 1_000_000,
+                        playable_abuf / 1_000_000,
+                        crate::aq::aq_bytes(vq),
+                        producer_done,
                     ));
                 } else {
                     log(&format!(
@@ -7067,7 +7093,7 @@ mod off_frame_release_tests {
         assert_eq!(shape.kind.code(), "release_timeout");
         let actions = crate::player::failure_actions(
             shape.kind,
-            crate::player::FailureContext { forced: false, can_retry: true, repair_idle: true },
+            crate::player::FailureContext { forced: false, direct_play_disabled: false, can_retry: true, repair_idle: true },
         );
         assert!(actions.contains(&crate::player::FailureAction::TryAgain), "{actions:?}");
 

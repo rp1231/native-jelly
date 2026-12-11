@@ -385,7 +385,7 @@ pub(super) fn transcode_spec<'a>(
 }
 
 
-pub(crate) use crate::catalog::session::{PlaybackQuality as Quality, DirectPlayMode, NextEpisodeMode, SkipInterval, RootBack, InstantDpadSeeking, DtsPassthrough, EpisodeNavigation, SubtitleSize, SubtitlePosition};
+pub(crate) use crate::catalog::session::{PlaybackQuality as Quality, DirectPlayMode, NextEpisodeMode, SkipInterval, RootBack, InstantDpadSeeking, DtsPassthrough, EpisodeNavigation, DolbyVisionMode, SubtitleSize, SubtitlePosition};
 
 
 /// The ladder IN ORDER, best first. The ONE place row order lives, so the picker's index mapping
@@ -707,6 +707,28 @@ pub(crate) enum PlayVerdict {
     DirectPlayDisabled,
     /// Force Direct Play is on, and this is why the original cannot play.
     Forced(ForcedFailure),
+    /// The app's own gate declined direct play for this reason, and the server then offered no
+    /// conversion either (`Refusal::NoDeliveryMethod`). Both are true, and the read-out says both:
+    /// the server is not blamed for the original the app chose not to play (#6).
+    Declined(DirectPlayDecline),
+}
+
+/// Which of the app's own gates declined direct play ([`direct_play_decline`]). Each names what the
+/// viewer could change, where anything can be changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectPlayDecline {
+    /// The Direct Play setting is Disabled.
+    Setting,
+    /// The link to the server (a relay) does not carry the original file.
+    Connection,
+    /// The chosen quality rung kept a source that does not state its codecs from playing as it is.
+    Quality,
+    /// The container is not one this pipeline streams.
+    Container,
+    /// The video is not one this TV shows as it is (codec, frame size, Dolby Vision layering).
+    Video,
+    /// No audio track is one this TV decodes.
+    Audio,
 }
 
 /// The limitation a Force Direct Play verdict names. Each one carries the same recovery step.
@@ -738,6 +760,14 @@ impl PlayVerdict {
                 Refusal::Unrecognized(_) => msg::widgets_verdict_server_refused(),
             },
             Self::DirectPlayDisabled => msg::widgets_verdict_direct_play_disabled(),
+            Self::Declined(why) => match why {
+                DirectPlayDecline::Setting => msg::widgets_verdict_declined_setting(),
+                DirectPlayDecline::Connection => msg::widgets_verdict_declined_connection(),
+                DirectPlayDecline::Quality => msg::widgets_verdict_declined_quality(),
+                DirectPlayDecline::Container => msg::widgets_verdict_declined_container(),
+                DirectPlayDecline::Video => msg::widgets_verdict_declined_video(),
+                DirectPlayDecline::Audio => msg::widgets_verdict_declined_audio(),
+            },
             Self::Forced(why) => match why {
                 ForcedFailure::NoOriginal => msg::widgets_verdict_forced_no_original(),
                 ForcedFailure::Container => msg::widgets_verdict_forced_container(),
@@ -879,10 +909,12 @@ pub(crate) struct ResolveEnv {
     /// force) and narrowed only by a recovery of this request. Every local gate below and the
     /// Jellyfin DeviceProfile read this value, so the two cannot disagree about one attempt.
     pub caps: std::sync::Arc<nj_platform::devcaps::Caps>,
-    /// Test-only replacement for the process cache. Capability is an explicit policy input in
-    /// regressions; no test mutates the production `OnceLock` or makes the whole host a DV set.
-    #[cfg(test)]
-    pub(super) dv_capability: Option<nj_platform::devcaps::dv::DvCapability>,
+    /// The viewer's Dolby Vision preference (`Auto` / `Off`), captured at the request so a toggle
+    /// on Settings never mutates an in-flight resolve.
+    pub dolby_vision_mode: DolbyVisionMode,
+    /// The TV's probed Dolby Vision capability, captured at the request (and overridable in tests
+    /// without mutating the process-global `OnceLock`).
+    pub(super) dv_capability: nj_platform::devcaps::dv::DvCapability,
 }
 
 
@@ -931,6 +963,25 @@ pub(super) fn source_kbps(d: &crate::metadata::Detail) -> i64 {
     match d.video.as_ref().map(|v| v.bitrate) {
         Some(b) if b > 0 => b,
         _ => d.bitrate,
+    }
+}
+
+/// Freeze the probed capability and the presentation gated by `mode` into one [`DvDecision`].
+/// `capability` keeps the probed answer for Diagnostics; `mode.gate` applies to `presentation`
+/// only.
+pub(crate) fn frozen_dv_decision(
+    mode: DolbyVisionMode,
+    probed: nj_platform::devcaps::dv::DvCapability,
+    dovi: crate::metadata::Dovi,
+    vcodec: &str,
+) -> crate::metadata::DvDecision {
+    crate::metadata::DvDecision {
+        capability: probed,
+        presentation: dovi.presentation_for_codec(
+            !crate::metadata::dv_withheld(),
+            mode.gate(probed),
+            vcodec,
+        ),
     }
 }
 
@@ -1013,6 +1064,9 @@ pub(crate) struct Plan {
     /// the video can hand it on (`PlaybackSession::src_dovi`).
     pub src_dovi: crate::metadata::Dovi,
     pub src_dv_decision: crate::metadata::DvDecision,
+    /// [`super::decision::RpuDv`], frozen here: open, with the Dolby Vision setting, for a file the
+    /// server reported no record for; closed otherwise.
+    pub(super) rpu_dv: super::decision::RpuDv,
     /// Does the direct-played audio track carry Dolby Atmos, for the Load payload's
     /// `contents.immersive` node. Set on the DIRECT-PLAY branch only, for the same reason `dovi`
     /// is: it describes the FILE's own elementary stream.
@@ -1179,20 +1233,7 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
     let dovi = plan.playing.as_ref().map(|p| p.dovi).unwrap_or_default();
     // Freeze the capability and derived presentation together. A late configd answer affects the
     // next route only; it cannot change this candidate between the gate and Starfish Load.
-    #[cfg(test)]
-    let dv_decision = match env.dv_capability {
-        Some(capability) => crate::metadata::DvDecision {
-            capability,
-            presentation: dovi.presentation_for_codec(
-                !crate::metadata::dv_withheld(),
-                capability,
-                vcodec,
-            ),
-        },
-        None => dovi.decision_now(vcodec),
-    };
-    #[cfg(not(test))]
-    let dv_decision = dovi.decision_now(vcodec);
+    let dv_decision = frozen_dv_decision(env.dolby_vision_mode, env.dv_capability, dovi, vcodec);
     let dv = dv_decision.presentation;
     let caps: &nj_platform::devcaps::Caps = &env.caps;
     let video_dp = if forced { video_feed_supported(vcodec, dv, caps) } else {
@@ -1330,6 +1371,13 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
     plan.contract.no_video_copy = no_video_copy;
     plan.src_dovi = dovi;
     plan.src_dv_decision = dv_decision;
+    // A remux can drop the container's record and keep the RPUs: the demuxer looks for them, and
+    // the route may declare them later in the play under the setting read now (`declare_rpu_dovi`).
+    plan.rpu_dv = if dovi.present {
+        super::decision::RpuDv::Closed
+    } else {
+        super::decision::RpuDv::Open { mode: env.dolby_vision_mode }
+    };
     plan.src_fps = plan.playing.as_ref().map_or(0.0, |p| p.video_fps);
     plan.src_measure = (env.src_kbps, src_w, src_h);
     plan.transport_kbps = plan
@@ -1369,6 +1417,20 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
             .or((env.sub_sid > 0).then_some(env.sub_sid))
             .unwrap_or(0)
     };
+    // The same gates `direct_candidate` composed, kept apart so a refusal can name the one that
+    // declined (`direct_play_decline`).
+    let decline_facts = DeclineFacts {
+        mode: env.direct_play_mode,
+        link_allows: crate::catalog::link_policy(location).direct_play,
+        quality_allows: quality_policy(playback_quality, true, env.src_kbps, src_w, src_h).direct_play,
+        live,
+        streamable: streamable && !part.is_empty(),
+        video_dp,
+        vcodec,
+        dv_refused: dv.refusal().is_some(),
+        audio_dp: audio_sel.is_some() || tracks.is_empty(),
+        tracks,
+    };
     let negotiation = client.negotiate(&crate::catalog::PlaybackAsk {
         rk,
         session: &session,
@@ -1399,8 +1461,21 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
         crate::catalog::Negotiation::Playable(n) => n,
         crate::catalog::Negotiation::Refused(why) => {
             crate::player::log(&format!("playbackinfo: REFUSED — {}", why.code()));
+            // **Whose refusal it is (#6).** No delivery method after the app itself declined direct
+            // play is the app's decline first: the read-out names it (and what would change it)
+            // rather than saying the server could not send the file it was never asked to send. A
+            // refusal the server stated (`ErrorCode`), or one after the app offered direct play,
+            // stays the server's.
+            let declined = (!forced && !direct_candidate && matches!(why, crate::catalog::Refusal::NoDeliveryMethod))
+                .then(|| direct_play_decline(&decline_facts))
+                .flatten();
+            if let Some(d) = declined {
+                crate::player::log(&format!("playbackinfo: direct play was declined here ({d:?}); naming that, not the server"));
+            }
             plan.verdict = Some(if forced {
                 PlayVerdict::Forced(ForcedFailure::Unauthorized)
+            } else if let Some(d) = declined {
+                PlayVerdict::Declined(d)
             } else {
                 PlayVerdict::Server(why)
             });
@@ -1963,6 +2038,65 @@ pub(super) fn direct_play_unproven(f: &Unproven<'_>) -> bool {
         && (f.video_dp || video_unknown)
         && (f.audio_dp || audio_unknown)
         && (video_unknown || audio_unknown)
+}
+
+/// What [`direct_play_decline`] judges: the same local gates `build_stream` composes into its
+/// direct-play offer, kept apart so the one that refused can be named.
+#[derive(Clone, Copy)]
+pub(super) struct DeclineFacts<'a> {
+    pub mode: DirectPlayMode,
+    /// [`crate::catalog::link_policy`]'s answer for the connection.
+    pub link_allows: bool,
+    /// [`quality_policy`]'s answer for the chosen rung (with Auto taken as allowing the original).
+    pub quality_allows: bool,
+    /// A Live TV channel: the server judges its source, not these gates.
+    pub live: bool,
+    pub streamable: bool,
+    pub video_dp: bool,
+    pub vcodec: &'a str,
+    pub dv_refused: bool,
+    pub audio_dp: bool,
+    pub tracks: &'a [crate::metadata::Stream],
+}
+
+/// PURE: which of the app's own gates declined direct play, if one did — the reason a refusal
+/// that follows (`Refusal::NoDeliveryMethod`) is the app's to name rather than the server's alone.
+///
+/// **The decline no other change could get past is the one named**, so the read-out never
+/// suggests a fix that would only meet the next refusal: the source as this TV sees it
+/// (container, video, audio) first, then the link, then the Direct Play setting. A source gate that
+/// failed only on a codec the source does not state is not a decline by itself —
+/// [`direct_play_unproven`] would have let the file play — unless the chosen quality rung is what
+/// stopped that, and then the rung is the reason. `None` when every gate passed, so a server that
+/// then offers nothing keeps the blame. A live channel's source is the server's to judge, so only
+/// the link and the setting apply to it.
+pub(super) fn direct_play_decline(f: &DeclineFacts<'_>) -> Option<DirectPlayDecline> {
+    // Force has its own verdicts and never asks the server to convert.
+    if f.mode == DirectPlayMode::Forced {
+        return None;
+    }
+    let blank = |c: &str| c.trim().is_empty();
+    let video_unknown = blank(f.vcodec) && !f.dv_refused;
+    let audio_unknown = !f.tracks.is_empty() && f.tracks.iter().all(|t| blank(&t.codec));
+    if !f.live {
+        if !f.streamable {
+            return Some(DirectPlayDecline::Container);
+        }
+        if !f.video_dp && !video_unknown {
+            return Some(DirectPlayDecline::Video);
+        }
+        if !f.audio_dp && !audio_unknown {
+            return Some(DirectPlayDecline::Audio);
+        }
+    }
+    if !f.link_allows {
+        return Some(DirectPlayDecline::Connection);
+    }
+    if f.mode == DirectPlayMode::Disabled {
+        return Some(DirectPlayDecline::Setting);
+    }
+    let unproven = !f.live && (!f.video_dp || !f.audio_dp);
+    (unproven && !f.quality_allows).then_some(DirectPlayDecline::Quality)
 }
 
 pub(super) fn direct_play_policy(mode: DirectPlayMode, policy: crate::catalog::LinkPolicy) -> crate::catalog::LinkPolicy {

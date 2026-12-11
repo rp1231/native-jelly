@@ -20,22 +20,80 @@ pub(super) fn to_annexb(buf: &[u8], is_hevc: bool, param: &[u8]) -> (bool, Vec<u
 /// [`to_annexb`] with the kind of keyframe the packet is ([`Keyframe`]), not just whether it is one.
 pub(super) fn to_annexb_class(buf: &[u8], is_hevc: bool, param: &[u8]) -> (Keyframe, Vec<u8>) {
     let mut out = Vec::new();
-    let key =
-        unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), NalFraming::Length(4), is_hevc, &mut DvP7Conversion::default(), false, param, &mut out) };
+    let key = unsafe {
+        packet_to_annexb(
+            buf.as_ptr(),
+            buf.len(),
+            NalFraming::Length(4),
+            is_hevc,
+            &mut DvP7Conversion::default(),
+            &mut DvActiveArea::default(),
+            false,
+            param,
+            &mut out,
+        )
+    };
     (key, out)
 }
 
 /// [`to_annexb`] for an H.264 packet the container flags as a keyframe (`AV_PKT_FLAG_KEY`).
 pub(super) fn to_annexb_flagged(buf: &[u8], param: &[u8]) -> (bool, Vec<u8>) {
     let mut out = Vec::new();
-    let key = unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), NalFraming::Length(4), false, &mut DvP7Conversion::default(), true, param, &mut out) };
+    let key = unsafe {
+        packet_to_annexb(
+            buf.as_ptr(),
+            buf.len(),
+            NalFraming::Length(4),
+            false,
+            &mut DvP7Conversion::default(),
+            &mut DvActiveArea::default(),
+            true,
+            param,
+            &mut out,
+        )
+    };
     (key.is_key(), out)
 }
 
 /// [`to_annexb`] for an HEVC stream with the Dolby Vision Profile 7 -> 8.1 conversion armed.
 pub(super) fn to_annexb_p7(buf: &[u8], param: &[u8]) -> (bool, Vec<u8>) {
     let mut out = Vec::new();
-    let key = unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), NalFraming::Length(4), true, &mut DvP7Conversion::new(true), false, param, &mut out) };
+    let key = unsafe {
+        packet_to_annexb(
+            buf.as_ptr(),
+            buf.len(),
+            NalFraming::Length(4),
+            true,
+            &mut DvP7Conversion::new(true),
+            &mut DvActiveArea::default(),
+            false,
+            param,
+            &mut out,
+        )
+    };
+    (key.is_key(), out)
+}
+
+/// [`to_annexb`] for an HEVC stream with explicit Dolby Vision conversion and active-area state.
+pub(super) fn to_annexb_dv(
+    buf: &[u8],
+    dv_p7: &mut DvP7Conversion,
+    dv_area: &mut DvActiveArea,
+) -> (bool, Vec<u8>) {
+    let mut out = Vec::new();
+    let key = unsafe {
+        packet_to_annexb(
+            buf.as_ptr(),
+            buf.len(),
+            NalFraming::Length(4),
+            true,
+            dv_p7,
+            dv_area,
+            false,
+            &[],
+            &mut out,
+        )
+    };
     (key.is_key(), out)
 }
 
@@ -47,6 +105,14 @@ pub(super) fn rpu_fixture_nal(file: &[u8]) -> Vec<u8> {
     let mut nal = vec![0x7C, 0x01];
     nal.extend_from_slice(&file[4..]);
     nal
+}
+
+/// Build a valid Profile 8.1 `UNSPEC62` RPU NAL with the given Level 5 active-area offsets.
+pub(super) fn rpu_with_l5(left: u16, right: u16, top: u16, bottom: u16) -> Vec<u8> {
+    let base = rpu_fixture_nal(include_bytes!("../../tests/fixtures/dovi-p7-mel-to-81-rpu.bin"));
+    let mut rpu = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(&base).unwrap();
+    rpu.set_active_area_offsets(left, right, top, bottom).unwrap();
+    rpu.write_hevc_unspec62_nalu().unwrap()
 }
 
 // -- parse_dovi_conf: the Dolby Vision configuration record ---------------------------

@@ -2660,7 +2660,7 @@ mod tests {
     }
 
     fn readout_of(e: &crate::player::ErrorShape) -> FailureReadout {
-        let cx = crate::player::FailureContext { forced: true, can_retry: true, repair_idle: true };
+        let cx = crate::player::FailureContext { forced: true, direct_play_disabled: false, can_retry: true, repair_idle: true };
         FailureReadout::of(e, crate::player::failure_actions(e.kind, cx), "0.7.0 · webOS 4.5 · code".into())
     }
 
@@ -2670,10 +2670,10 @@ mod tests {
     #[test]
     fn the_forced_readout_says_what_and_why_once_and_draws_the_diagnostics_as_the_footer() {
         use crate::player::FailureAction as A;
-        let verdict = crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video).text().to_owned();
+        let verdict = crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video);
         let e = crate::player::failtest_policy_shape_for_test(&verdict);
         let r = readout_of(&e);
-        assert_eq!(r.reason(), verdict.as_str());
+        assert_eq!(r.reason(), verdict.text());
         assert_eq!(r.note(), None, "the verdict already names the cause");
         assert_eq!(r.actions(), &[A::PlayAutomatically, A::Back]);
         assert_eq!(r.footer(), "0.7.0 · webOS 4.5 · code");
@@ -2685,12 +2685,34 @@ mod tests {
             "the footer line is drawn at the foot of the screen: {texts:?}");
     }
 
+    #[test]
+    fn direct_play_disabled_readout_uses_alert_glyph_and_verdict_without_note() {
+        use crate::player::FailureAction as A;
+        let verdict = crate::route::PlayVerdict::DirectPlayDisabled;
+        let e = crate::player::failtest_policy_shape_for_test(&verdict);
+        let cx = crate::player::FailureContext {
+            forced: false,
+            direct_play_disabled: true,
+            can_retry: true,
+            repair_idle: true,
+        };
+        let r = FailureReadout::of(
+            &e,
+            crate::player::failure_actions(e.kind, cx),
+            "0.7.0 · webOS 4.5 · code".into(),
+        );
+        assert_eq!(r.glyph, crate::ui::icons::Icon::Alert);
+        assert_eq!(r.reason(), verdict.text());
+        assert_eq!(r.note(), None);
+        assert_eq!(r.actions(), &[A::PlayAutomatically, A::Back]);
+    }
+
     /// The read-out's row, note and footer stack top to bottom inside the safe band, and the
     /// footer never meets the row.
     #[test]
     fn the_diagnostics_footer_sits_below_the_row_inside_the_safe_bottom_band() {
         use nj_base::fontcov::advances::ShippedMeasure;
-        let verdict = crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video).text().to_owned();
+        let verdict = crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video);
         let e = crate::player::failtest_policy_shape_for_test(&verdict);
         let r = readout_of(&e);
         let row_bottom = r.frames(&ShippedMeasure).iter().flatten().map(|f| f.y + f.h).fold(0.0, f32::max);
@@ -2754,6 +2776,55 @@ mod tests {
             }
         }
         assert!(out.is_empty(), "verdicts cut short:\n  {}", out.join("\n  "));
+    }
+
+    /// **#6 at the read-out:** a decline the app made, then no conversion, reads as the app's own
+    /// reason. The setting's verdict is the reason itself (the setting is the one fix, and the row
+    /// offers it); the TV's, the link's and the rung's are the note beneath a reason that no
+    /// longer says the server alone could not play the file.
+    #[test]
+    fn a_declined_readout_names_the_apps_reason() {
+        use crate::player::FailureAction as A;
+        use crate::route::{DirectPlayDecline as D, PlayVerdict};
+        let _g = nj_base::testlock::serial();
+        let setting = PlayVerdict::Declined(D::Setting);
+        let mut ps = crate::route::PlaybackSession::default();
+        crate::route::refuse_for_test(&mut ps, setting.clone());
+        let e = crate::player::error_now(&ps);
+        let r = FailureReadout::of(&e, crate::player::failure_actions(e.kind, crate::player::FailureContext { can_retry: true, ..crate::player::failure_context(&ps) }),
+            "0.7.0 · webOS 4.5 · code".into());
+        assert_eq!(r.reason(), setting.text());
+        assert_eq!(r.note(), None);
+        assert_eq!(r.actions(), &[A::PlayAutomatically, A::Back]);
+        for why in [D::Connection, D::Quality, D::Container, D::Video, D::Audio] {
+            let verdict = PlayVerdict::Declined(why);
+            let mut ps = crate::route::PlaybackSession::default();
+            crate::route::refuse_for_test(&mut ps, verdict.clone());
+            let e = crate::player::error_now(&ps);
+            let r = readout_of(&e);
+            assert_eq!(r.reason(), nj_platform::i18n::msg::widgets_reason_declined(), "{why:?}");
+            assert_eq!(r.note(), Some(verdict.text()), "{why:?}");
+        }
+    }
+
+    /// Every decline's sentence fits the reason slot in every shipped language: the setting's is
+    /// drawn as the reason, and the others' reason line is the shared one.
+    #[test]
+    fn every_declined_reason_fits_the_reason_slot_in_every_language() {
+        use nj_base::fontcov::advances::ShippedMeasure;
+        use crate::ui::fit::HEADROOM;
+        use nj_platform::i18n::{language_on_this_thread_for_test, msg, Preference};
+        let mut out = Vec::new();
+        for language in [Preference::En, Preference::Es, Preference::Be, Preference::Ru] {
+            let _guard = language_on_this_thread_for_test(language);
+            for s in [msg::widgets_verdict_declined_setting(), msg::widgets_reason_declined()] {
+                let c = std::ffi::CString::new(s).unwrap();
+                if StatusOverlay::failed_reason_truncates(&c, &ShippedMeasure, HEADROOM) {
+                    out.push(format!("{}: {s}", language.tag()));
+                }
+            }
+        }
+        assert!(out.is_empty(), "reasons cut short:\n  {}", out.join("\n  "));
     }
 
     /// …and when it does, it owns the WHOLE frame: `draw_hud` draws nothing — no scrim, no

@@ -583,24 +583,6 @@ impl Dovi {
     ) -> DvPresentation {
         self.presentation(signal, capability, dv_video_codec(self.profile, codec))
     }
-
-    /// Resolve a fresh decision from the cached platform answer and the boot-latched diagnostic
-    /// signal. Call once at a route boundary; installed playback must retain the returned value.
-    pub(crate) fn presentation_now(&self, codec: &str) -> DvPresentation {
-        self.presentation_for_codec(
-            !dv_withheld(),
-            nj_platform::devcaps::dv::capability(),
-            codec,
-        )
-    }
-
-    pub(crate) fn decision_now(&self, codec: &str) -> DvDecision {
-        let capability = nj_platform::devcaps::dv::capability();
-        DvDecision {
-            capability,
-            presentation: self.presentation_for_codec(!dv_withheld(), capability, codec),
-        }
-    }
 }
 
 /// Only these profile/codec pairs have a supported single-stream Dolby Vision feed.
@@ -651,6 +633,9 @@ pub(crate) enum DvPresentation {
 
 /// The platform answer and the presentation derived from it at one route boundary. Both are
 /// copyable so reload, recovery and rollback preserve the installed decision exactly.
+///
+/// `capability` is the probed-only readout (for Diagnostics); `DolbyVisionMode::gate` applies to
+/// `presentation` only.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct DvDecision {
     pub(crate) capability: nj_platform::devcaps::dv::DvCapability,

@@ -201,7 +201,7 @@ fn native_clock_silence_ms() -> Option<u32> {
 /// boundary, so a stream holding 5.6 s whose callback is 1.2 s late keeps playing and only a
 /// reserve the stopped clock has already outlasted counts. An unknowable reserve (`None`, the
 /// audio lane silent after an open or a seek) holds nothing, exactly as it arms no `StallGuard`.
-/// User Pause never reaches here — [`maybe_begin_hls_rebuffer`] returns before this on
+/// User Pause never reaches here — [`maybe_begin_rebuffer`] returns before this on
 /// `TX.paused` and restarts the observation — and an internal hold cannot re-arm, because the
 /// hold sets `prime_play`, which returns at the same place.
 fn native_clock_stopped(silence_ms: Option<u32>, buffered_ms: Option<i64>) -> bool {
@@ -245,19 +245,92 @@ fn rebuffer_request_is_current(
     requested && (requested_tail_ns < 0 || current_tail_ns <= requested_tail_ns)
 }
 
+/// Playable progressive reserve (fed ahead of presentation + queued AU span) in milliseconds,
+/// or `None` when no presentation callback has been observed yet.
+fn progressive_reserve_ms(eng: &Engine) -> Option<i64> {
+    let pres = SHARED.pres_fed.load(Relaxed);
+    if pres == super::engine::PRES_NONE || SHARED.dg_vpres_at.load(Relaxed) == 0 {
+        return None;
+    }
+    let vq = crate::aq::queue_ptr(eng.aq_video.as_ref());
+    let aq = crate::aq::queue_ptr(eng.aq_audio.as_ref());
+    let v_res = (eng.max_fed_video_pts - pres)
+        .max(0)
+        .saturating_add(crate::aq::aq_span_ns(vq));
+    let res_ns = if eng.max_fed_audio_pts > 0 {
+        let a_res = (eng.max_fed_audio_pts - pres)
+            .max(0)
+            .saturating_add(crate::aq::aq_span_ns(aq));
+        v_res.min(a_res)
+    } else {
+        v_res
+    };
+    Some(res_ns / 1_000_000)
+}
+
 /// Stop the INTERNAL A/V clock at a physical reserve boundary while leaving demux and feeding
 /// alive. This is intentionally not `TX.paused`: the viewer did not pause, and the whole point is
-/// to keep acquiring until `try_prime` sees enough measured runway to resume smoothly.
-fn maybe_begin_hls_rebuffer(ps: &crate::route::PlaybackSession, mt: &MainThread, eng: &mut Engine) {
-    if !crate::route::is_segmented_hls(ps)
+/// to keep acquiring until `try_prime` sees enough measured runway (HLS) or queue depth
+/// (progressive Original) to resume smoothly.
+fn maybe_begin_rebuffer(ps: &crate::route::PlaybackSession, mt: &MainThread, eng: &mut Engine) {
+    let hold_route = super::HoldRoute::of(
+        crate::route::is_segmented_hls(ps),
+        crate::route::preview_request(ps),
+        crate::route::is_progressive_original(ps),
+    );
+    if hold_route == super::HoldRoute::Unheld
         || eng.stage < Stage::Playing
         || eng.prime_play
         || TX.paused.load(Relaxed)
+        || SHARED.seeking.load(Relaxed)
+        || eng.rebase_pending
+        || (hold_route == super::HoldRoute::ProgressiveOriginal
+            && (eng.eos_pushed
+                || crate::aq::aq_producer_done(crate::aq::queue_ptr(eng.aq_video.as_ref()))))
     {
         // Each of these legitimately stops the native clock, so none of them may be read later as
         // a stalled one: a viewer paused for a minute must resume into playback, not into an
         // instant internal hold, and the tick after this hold releases must start counting again.
         restart_native_clock_watch();
+        SHARED.reset_progressive_rebuffer();
+        return;
+    }
+    if hold_route == super::HoldRoute::ProgressiveOriginal {
+        let qv_bytes = crate::aq::aq_bytes(crate::aq::queue_ptr(eng.aq_video.as_ref())) as i64;
+        SHARED
+            .progressive_video_queued_bytes
+            .store(qv_bytes, Relaxed);
+        let debt_tripped = SHARED.progressive_debt_tripped.load(Acquire);
+        let reserve_ms = progressive_reserve_ms(eng);
+        let silence_ms = native_clock_silence_ms();
+        let clock_stopped = native_clock_stopped(silence_ms, reserve_ms);
+        if !debt_tripped && !clock_stopped {
+            return;
+        }
+        let Some(pause_token) = SHARED.prepare_progressive_rebuffer_pause() else {
+            super::log("progressive: auto-rebuffer pause deferred by clock transition; will retry");
+            return;
+        };
+        let paused = unsafe { super::sink().pause(mt) };
+        match SHARED.complete_progressive_rebuffer_pause(pause_token, paused != 0) {
+            HlsPauseCompletion::Accepted => {}
+            HlsPauseCompletion::Refused => {
+                super::log("progressive: auto-rebuffer pause refused by Starfish; will retry");
+                return;
+            }
+            HlsPauseCompletion::Stale => {
+                super::log("progressive: auto-rebuffer pause result was stale; will retry");
+                return;
+            }
+        }
+        arm_live_clock_prime(eng);
+        super::log(&format!(
+            "progressive: auto-rebuffer pause debt={} reserve={}ms silent={}ms qv={}B",
+            debt_tripped,
+            reserve_ms.unwrap_or(-1),
+            silence_ms.map_or(-1, i64::from),
+            qv_bytes,
+        ));
         return;
     }
     // Consume atomically: a worker request racing this tick must either be the value returned here
@@ -637,21 +710,21 @@ fn recover_refused_audio(
     Some(offset_secs * 1_000_000_000)
 }
 
-/// The native surround Opus watchdog ([`super::native_stall`]): true on the one frame it fires.
+/// The native-audio watchdog ([`super::native_stall`]): true on the one frame it fires.
 /// The caller hands the audio to the recovery, whose named record is the learner.
-fn native_audio_stall_fired(ps: &crate::route::PlaybackSession, eng: &mut Engine, now: u32) -> bool {
+fn native_audio_stall_fired(eng: &mut Engine, now: u32) -> bool {
     use super::native_stall::{Probe, Step, NATIVE_AUDIO_STALL_MS};
     let queue = |q: &Option<Box<crate::aq::AuQueue>>| {
         q.as_ref().map_or(0, |q| crate::aq::aq_bytes(&**q as *const _ as *mut _) as i64)
     };
     let (qa, qv) = (queue(&eng.aq_audio), queue(&eng.aq_video));
-    let fed = crate::route::fed_audio(ps);
-    let channels = fed.as_ref().filter(|audio| audio.codec == "opus").map_or(0, |audio| audio.channels);
+    let fed = SHARED.native_audio_fed();
     let (fed_video, fed_audio) = super::engine::fed_totals();
     let probe = Probe {
         now,
-        channels,
+        fed,
         feed_open: TX.feed_allowed(),
+        seek_holding: eng.rebase_pending || TX.seek_to_ns.load(Relaxed) >= 0,
         load_returned: SHARED.native_load_returned(eng.native_epoch),
         frames: SHARED.frames.load(Relaxed),
         accepted: fed_video + fed_audio,
@@ -662,10 +735,13 @@ fn native_audio_stall_fired(ps: &crate::route::PlaybackSession, eng: &mut Engine
     match eng.native_stall.step(&probe) {
         Step::Quiet => false,
         Step::Armed => {
-            super::log(&format!(
-                "native audio: watching Opus with {channels} channels (audio queue {qa} B, video queue {qv} B); \
-                 fires if nothing is accepted for {NATIVE_AUDIO_STALL_MS} ms with no picture"
-            ));
+            if let Some((kind, channels)) = fed {
+                super::log(&format!(
+                    "native audio: watching {} with {channels} channels (audio queue {qa} B, video queue {qv} B); \
+                     fires if nothing is accepted for {NATIVE_AUDIO_STALL_MS} ms with no picture",
+                    kind.label()
+                ));
+            }
             false
         }
         Step::Fire { armed_ms, stalled_ms, accepted } => {
@@ -736,16 +812,55 @@ fn withdraw_dolby_vision(
         eng.dv_start.stand_down();
         return None;
     }
+    let target = reload_target(w.in_place, || w.armed_target.unwrap_or(w.kf_pts));
+    super::log(&w.line(target));
+    Some(target)
+}
+
+/// Where a reload that replaces the Engine goes: the newest coalesced tap ([`take_tap_target`]),
+/// else, when `in_place` says a seek is still landing, that seek's own target, else `otherwise()`.
+/// `seek_target_ns` outlives its landing, so it names where to go only while `in_place` holds.
+/// Never negative.
+fn reload_target(in_place: bool, otherwise: impl FnOnce() -> i64) -> i64 {
+    take_tap_target()
+        .unwrap_or_else(|| {
+            let seek = SHARED.seek_target_ns.load(Relaxed);
+            if in_place && seek >= 0 { seek } else { otherwise() }
+        })
+        .max(0)
+}
+
+/// The newest coalesced tap, taken and committed as the seek stuck-watchdog adopts it
+/// (`commit_user_seek` included): where a reload that replaces the Engine goes when one is pending.
+fn take_tap_target() -> Option<i64> {
     let tap = TX.seek_to_ns.swap(-1, Relaxed);
-    let target = if tap >= 0 {
+    (tap >= 0).then(|| {
         crate::route::commit_user_seek();
         tap
-    } else {
-        let in_place = SHARED.seek_target_ns.load(Relaxed);
-        if w.in_place && in_place >= 0 { in_place } else { w.armed_target.unwrap_or(w.kf_pts) }
+    })
+}
+
+/// Dolby Vision the server did not report (issue #7): the demuxer found RPUs in a stream whose
+/// container has no configuration record (`ff::RpuOnlyScan`, `Shared::rpu_dovi`), so the Load
+/// declared no node and the panel shows the base layer. Once this Engine's Load has returned (a
+/// teardown never waits on one in flight), with no claim out (it owns the route's reload), no
+/// Original trial still unproven and no trailer preview, the route may declare them
+/// (`route::declare_rpu_dovi`, at most once a play, so this cannot loop). Answers where the reload
+/// goes: the newest tap, else the target of an in-place seek still landing, else where the Engine
+/// is playing.
+fn declare_rpu_dolby_vision(ps: &mut crate::route::PlaybackSession, eng: &Engine) -> Option<i64> {
+    let rpu = SHARED.rpu_dovi()?;
+    if !crate::route::rpu_dovi_open(ps)
+        || !SHARED.native_load_returned(eng.native_epoch)
+        || crate::route::claim_in_flight()
+        || crate::route::original_recovery_pending()
+        || crate::route::preview_request(ps)
+        || !crate::route::declare_rpu_dovi(ps, rpu)
+    {
+        return None;
     }
-    .max(0);
-    super::log(&w.line(target));
+    let target = reload_target(eng.rebase_pending, || SHARED.playpos_ns.load(Relaxed));
+    super::log(&format!("dv: reload at {:.3}s with DolbyHdrInfo", target as f64 / 1e9));
     Some(target)
 }
 
@@ -1052,6 +1167,12 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
         set_state(PlaybackState::Error);
         return;
     }
+    // ---------- Dolby Vision found in the RPUs of a stream with no record (#7): declared once,
+    // with one reload that carries the node.
+    if let Some(target) = declare_rpu_dolby_vision(ps, eng) {
+        settle_reload(super::engine::reload_at(ps, pa, target), "Dolby Vision found in the RPUs");
+        return; // REPLACES the engine — eng dangles
+    }
     // ---------- the Dolby Vision landing guard (upstream #1166): a declared landing the firmware's
     // splitter would skip (the keyframe was held back at the landing) or that no position update
     // follows turns the declaration off for this play and reloads once. It runs BEFORE the native
@@ -1064,7 +1185,7 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
             return; // REPLACES the engine — eng dangles
         }
     }
-    if !eng.preview_abandon && native_audio_stall_fired(ps, eng, now) {
+    if !eng.preview_abandon && native_audio_stall_fired(eng, now) {
         // A trailer preview is direct-play only: its stall ends the preview, never the player.
         if crate::route::preview_request(ps) {
             finish_preview_open_failure(ps, pa);
@@ -1898,7 +2019,7 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
     // issuing Play. NOT while a seek is armed: on a resume the seek is armed before PLAYING, so
     // feeding first would present the file start for a frame before the seek repositions — a
     // visible jump. ----------
-    maybe_begin_hls_rebuffer(ps, mt, eng);
+    maybe_begin_rebuffer(ps, mt, eng);
     if eng.stage >= Stage::Playing && TX.feed_allowed() && TX.seek_to_ns.load(Relaxed) < 0 {
         if stream {
             // Two-lane feed, then the prime attempt — the ordering and the reason both live in
@@ -2325,6 +2446,19 @@ mod native_seek_pump_tests {
         super::super::engine::RELOAD_AT_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    struct StallWatchGuard;
+    impl StallWatchGuard {
+        fn new(kind: super::super::native_stall::Kind, channels: u32) -> Self {
+            SHARED.publish_native_audio_fed(kind, channels);
+            Self
+        }
+    }
+    impl Drop for StallWatchGuard {
+        fn drop(&mut self) {
+            SHARED.native_audio_fed.store(0, Release);
+        }
+    }
+
     /// A decoder that swallows a native surround Opus feed gives no picture and no error, so the
     /// viewer sat on "Buffering" for good. With no way to convert (this rig plans no route) the
     /// stall must still end on the read-out.
@@ -2333,6 +2467,7 @@ mod native_seek_pump_tests {
         let _serial = nj_base::testlock::serial();
         let mut rig = Rig::new(None);
         crate::route::feed_native_audio_for_test(&mut rig.ps, "opus", 6);
+        let _fed = StallWatchGuard::new(super::super::native_stall::Kind::Opus, 6);
         let epoch = rig.eng().native_epoch;
         assert!(SHARED.mark_native_load_returned(epoch).is_some(), "premise: the Load returned");
         let eng = rig.eng();
@@ -2347,6 +2482,53 @@ mod native_seek_pump_tests {
         rig.frame();
         rig.frame();
         assert_eq!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error);
+    }
+
+    #[test]
+    fn a_swallowed_dts_feed_fires_stall_and_ends_on_readout_under_force() {
+        let _serial = nj_base::testlock::serial();
+        for channels in [2u32, 6] {
+            let mut rig = Rig::new(None);
+            crate::route::force_direct_play_for_test(&mut rig.ps);
+            crate::route::feed_native_audio_for_test(&mut rig.ps, "dca", i64::from(channels));
+            let _fed = StallWatchGuard::new(super::super::native_stall::Kind::Dts, channels);
+            let epoch = rig.eng().native_epoch;
+            assert!(SHARED.mark_native_load_returned(epoch).is_some());
+            let eng = rig.eng();
+            eng.stage = Stage::Loading;
+            for (queue, es) in [(eng.aq_video.as_mut(), 1), (eng.aq_audio.as_mut(), 2)] {
+                let q = &mut **queue.expect("the Engine's queues") as *mut crate::aq::AuQueue;
+                assert_eq!(crate::aq::aq_push(q, [0u8; 64].as_ptr(), 64, 0, 1, es), 0);
+            }
+            rig.frame();
+            assert_ne!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error, "only armed");
+            rig.now += super::super::native_stall::NATIVE_AUDIO_STALL_MS + 100;
+            rig.frame();
+            rig.frame();
+            assert_eq!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error, "{channels} ch DTS");
+        }
+    }
+
+    #[test]
+    fn seek_holding_prevents_native_audio_stall_from_arming() {
+        let _serial = nj_base::testlock::serial();
+        let mut rig = Rig::new(None);
+        crate::route::feed_native_audio_for_test(&mut rig.ps, "dca", 6);
+        let _fed = StallWatchGuard::new(super::super::native_stall::Kind::Dts, 6);
+        let epoch = rig.eng().native_epoch;
+        assert!(SHARED.mark_native_load_returned(epoch).is_some());
+        let eng = rig.eng();
+        eng.stage = Stage::Loading;
+        eng.rebase_pending = true;
+        for (queue, es) in [(eng.aq_video.as_mut(), 1), (eng.aq_audio.as_mut(), 2)] {
+            let q = &mut **queue.expect("the Engine's queues") as *mut crate::aq::AuQueue;
+            assert_eq!(crate::aq::aq_push(q, [0u8; 64].as_ptr(), 64, 0, 1, es), 0);
+        }
+        rig.frame();
+        rig.now += super::super::native_stall::NATIVE_AUDIO_STALL_MS + 5_000;
+        rig.frame();
+        rig.frame();
+        assert_ne!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error);
     }
 
     #[test]
@@ -2597,3 +2779,7 @@ mod native_seek_pump_tests {
 #[cfg(all(test, feature = "hostsim"))]
 #[path = "dv_start_pump_tests.rs"]
 mod dv_start_pump_tests;
+
+#[cfg(all(test, feature = "hostsim"))]
+#[path = "progressive_rebuffer_pump_tests.rs"]
+mod progressive_rebuffer_pump_tests;

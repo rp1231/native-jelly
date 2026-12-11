@@ -502,7 +502,7 @@ fn an_unconfirmed_profile_5_withdraws_video_copy() {
             eac3_only(),
             Vec::new(),
             |env| {
-                env.dv_capability = Some(capability);
+                env.dv_capability = capability;
                 if let Some(item) = env.cached_item.as_mut() {
                     item.dovi = p5();
                 }
@@ -722,7 +722,7 @@ fn resolve_dv(answer: &str) -> Plan {
         vec![jf_track(1, "dca", 6, "eng", true)],
         Vec::new(),
         |env| {
-            env.dv_capability = Some(nj_platform::devcaps::dv::DvCapability::Supported);
+            env.dv_capability = nj_platform::devcaps::dv::DvCapability::Supported;
             if let Some(item) = env.cached_item.as_mut() {
                 item.dovi = crate::metadata::Dovi { present: true, profile: 8, bl_compat: 1, ..crate::metadata::Dovi::NONE };
             }
@@ -796,4 +796,35 @@ fn a_live_channel_lets_the_server_choose_and_names_no_media_source() {
     assert!(body["MediaSourceId"].is_null(), "{body}");
     assert!(plan.verdict.is_none(), "{:?}", plan.verdict);
     assert!(plan.url.contains(&format!("LiveStreamId={LIVE_STREAM_ID}")), "{}", plan.url);
+}
+
+/// **A file with no Dolby Vision record leaves its play open to the RPUs' declaration (#7)**, with
+/// the Dolby Vision setting frozen at the resolve; a file whose record the server reported closes it,
+/// since the record already decided. Planned on the direct-play answer of an HEVC file.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn the_resolve_opens_a_file_with_no_record_to_the_rpus_declaration() {
+    use crate::catalog::session::DolbyVisionMode;
+    let resolve = |dovi: crate::metadata::Dovi, mode: DolbyVisionMode| {
+        let (plan, _) = resolve_jf(
+            playback_info(true, "mkv", HEVC_EAC3, None),
+            default_user(),
+            eac3_only(),
+            Vec::new(),
+            |env| {
+                env.dv_capability = nj_platform::devcaps::dv::DvCapability::Supported;
+                env.dolby_vision_mode = mode;
+                if let Some(item) = env.cached_item.as_mut() {
+                    item.dovi = dovi;
+                }
+            },
+        );
+        assert!(plan.tsession.is_empty(), "the premise: a direct play");
+        plan.rpu_dv
+    };
+    let none = crate::metadata::Dovi::NONE;
+    assert_eq!(resolve(none, DolbyVisionMode::Auto), RpuDv::Open { mode: DolbyVisionMode::Auto });
+    assert_eq!(resolve(none, DolbyVisionMode::Off), RpuDv::Open { mode: DolbyVisionMode::Off });
+    let p81 = crate::metadata::Dovi { present: true, profile: 8, bl_compat: 1, ..crate::metadata::Dovi::NONE };
+    assert_eq!(resolve(p81, DolbyVisionMode::Auto), RpuDv::Closed);
 }
