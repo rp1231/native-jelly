@@ -83,6 +83,15 @@ pub(crate) fn time_of_day(unix_s: i64, offset_s: i64) -> String {
     format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
 }
 
+/// Names the dynamic range carried by the selected video. SDR needs no badge.
+pub(crate) fn dynamic_range(hdr: bool, dolby_vision: bool) -> Option<&'static str> {
+    match (hdr, dolby_vision) {
+        (_, true) => Some("Dolby Vision"),
+        (true, false) => Some("HDR"),
+        (false, false) => None,
+    }
+}
+
 pub(crate) fn unix_now_s() -> Option<i64> {
     let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
     i64::try_from(elapsed.as_secs()).ok()
@@ -231,6 +240,16 @@ pub(crate) fn resolution(res: &str, width: i64, height: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::resolution;
+
+    /// Plyn #1348: Detail names the file's dynamic range beside its resolution; Dolby Vision
+    /// outranks the HDR base layer it carries, and SDR needs no chip.
+    #[test]
+    fn the_dynamic_range_chip_names_dolby_vision_over_hdr_and_nothing_for_sdr() {
+        assert_eq!(super::dynamic_range(false, false), None);
+        assert_eq!(super::dynamic_range(true, false), Some("HDR"));
+        assert_eq!(super::dynamic_range(true, true), Some("Dolby Vision"));
+        assert_eq!(super::dynamic_range(false, true), Some("Dolby Vision"));
+    }
 
     /// A time of day is the local wall clock: the offset applies, and it wraps past midnight.
     #[test]

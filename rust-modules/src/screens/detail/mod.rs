@@ -2655,6 +2655,10 @@ impl DetailScreen {
                 measure,
             ) + theme::space::XS;
         }
+        if let Some(range) = crate::ui::fmt::dynamic_range(d.hdr, d.dovi.present) {
+            x += crate::ui::widgets::keyline_chip(p, x, cy, range, theme::TEXT_SECONDARY, measure)
+                + theme::space::XS;
+        }
         for (present, label) in [
             (!d.subs.is_empty(), nj_platform::i18n::msg::widgets_badge_cc()),
             (d.subs.iter().any(|s| s.sdh), nj_platform::i18n::msg::widgets_badge_sdh()),
