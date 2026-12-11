@@ -327,11 +327,25 @@ static NATIVE_UNLOAD_COMPLETED: AtomicBool = AtomicBool::new(false);
 static LIFECYCLE_BLOCKED: AtomicBool = AtomicBool::new(false);
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static TICKING: AtomicBool = AtomicBool::new(false);
+/// Test-only: stops the `clocksink` thread reporting positions while a test drives them itself.
+#[cfg(test)]
 static TICKER_HUSHED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 pub(crate) fn hush_ticker_for_test(hush: bool) {
     TICKER_HUSHED.store(hush, Relaxed);
+}
+
+/// Whether a test has hushed the ticker; always false outside tests.
+fn ticker_hushed() -> bool {
+    #[cfg(test)]
+    {
+        TICKER_HUSHED.load(Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 /// Presentation position at the moment the clock last started running, in FED-PTS space.
 static BASE_NS: AtomicI64 = AtomicI64::new(0);
@@ -549,7 +563,7 @@ impl Clock {
                 if !LOADED.load(Relaxed) {
                     continue;
                 }
-                if !TICKER_HUSHED.load(Relaxed) && PLAYING.load(Relaxed) {
+                if !ticker_hushed() && PLAYING.load(Relaxed) {
                     report_position(Clock::position_ns());
                 }
             });

@@ -731,7 +731,15 @@ pub(crate) struct Shared {
     /// a network operation is blocked and both of its boolean snapshots therefore read false.
     pub hls_internal_hold_epoch: AtomicU64,
     progressive_clock_debt: Mutex<super::clock_debt::ClockDebt>,
+    /// Latched true when the progressive clock-debt detector fires: written by
+    /// [`Shared::note_native_position`] on the Starfish callback thread (Release), cleared by
+    /// [`Shared::reset_progressive_rebuffer`]; read by the pump's `maybe_begin_rebuffer` (Acquire)
+    /// on the main thread to begin an auto-rebuffer hold on a progressive Original.
     pub progressive_debt_tripped: AtomicBool,
+    /// Bytes in the app's video queue at the pump's last progressive-Original tick: written by the
+    /// pump's `maybe_begin_rebuffer` (main thread), zeroed per session; read by
+    /// [`Shared::note_native_position`] so a queue over `clock_debt::QUEUE_RESET_BYTES` resets
+    /// the debt (the link is ahead of the decoder).
     pub progressive_video_queued_bytes: AtomicI64,
     /// One synchronized authority for native Pause/Play issuance, the pause-local conservation
     /// certificate and candidate/trial exclusion. FFI is called outside this mutex through a

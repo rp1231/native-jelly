@@ -712,7 +712,7 @@ fn recover_refused_audio(
 
 /// The native-audio watchdog ([`super::native_stall`]): true on the one frame it fires.
 /// The caller hands the audio to the recovery, whose named record is the learner.
-fn native_audio_stall_fired(_ps: &crate::route::PlaybackSession, eng: &mut Engine, now: u32) -> bool {
+fn native_audio_stall_fired(eng: &mut Engine, now: u32) -> bool {
     use super::native_stall::{Probe, Step, NATIVE_AUDIO_STALL_MS};
     let queue = |q: &Option<Box<crate::aq::AuQueue>>| {
         q.as_ref().map_or(0, |q| crate::aq::aq_bytes(&**q as *const _ as *mut _) as i64)
@@ -812,14 +812,22 @@ fn withdraw_dolby_vision(
         eng.dv_start.stand_down();
         return None;
     }
-    let target = take_tap_target()
-        .unwrap_or_else(|| {
-            let in_place = SHARED.seek_target_ns.load(Relaxed);
-            if w.in_place && in_place >= 0 { in_place } else { w.armed_target.unwrap_or(w.kf_pts) }
-        })
-        .max(0);
+    let target = reload_target(w.in_place, || w.armed_target.unwrap_or(w.kf_pts));
     super::log(&w.line(target));
     Some(target)
+}
+
+/// Where a reload that replaces the Engine goes: the newest coalesced tap ([`take_tap_target`]),
+/// else, when `in_place` says a seek is still landing, that seek's own target, else `otherwise()`.
+/// `seek_target_ns` outlives its landing, so it names where to go only while `in_place` holds.
+/// Never negative.
+fn reload_target(in_place: bool, otherwise: impl FnOnce() -> i64) -> i64 {
+    take_tap_target()
+        .unwrap_or_else(|| {
+            let seek = SHARED.seek_target_ns.load(Relaxed);
+            if in_place && seek >= 0 { seek } else { otherwise() }
+        })
+        .max(0)
 }
 
 /// The newest coalesced tap, taken and committed as the seek stuck-watchdog adopts it
@@ -851,13 +859,7 @@ fn declare_rpu_dolby_vision(ps: &mut crate::route::PlaybackSession, eng: &Engine
     {
         return None;
     }
-    let target = take_tap_target()
-        .unwrap_or_else(|| {
-            // `seek_target_ns` outlives its landing: it names where to go only while one is pending.
-            let in_place = SHARED.seek_target_ns.load(Relaxed);
-            if eng.rebase_pending && in_place >= 0 { in_place } else { SHARED.playpos_ns.load(Relaxed) }
-        })
-        .max(0);
+    let target = reload_target(eng.rebase_pending, || SHARED.playpos_ns.load(Relaxed));
     super::log(&format!("dv: reload at {:.3}s with DolbyHdrInfo", target as f64 / 1e9));
     Some(target)
 }
@@ -1183,7 +1185,7 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
             return; // REPLACES the engine — eng dangles
         }
     }
-    if !eng.preview_abandon && native_audio_stall_fired(ps, eng, now) {
+    if !eng.preview_abandon && native_audio_stall_fired(eng, now) {
         // A trailer preview is direct-play only: its stall ends the preview, never the player.
         if crate::route::preview_request(ps) {
             finish_preview_open_failure(ps, pa);

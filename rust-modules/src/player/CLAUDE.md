@@ -128,7 +128,11 @@ something.
   the Load has returned the pump (`declare_rpu_dolby_vision`) has the route declare it
   (`route::declare_rpu_dovi`: direct play only, no claim or unproven Original trial out, with the
   Dolby Vision setting frozen at the resolve in `route::RpuDv`, so Off and a set without confirmed
-  support change nothing) and reloads once with the node. Unverified on the TV.
+  support change nothing) and reloads once with the node. Unverified on the TV. Every HEVC RPU
+  (P5, P8 and converted P7) also passes `ff::fit_active_area`, which zeroes foreign Level 5
+  active-area offsets that cannot describe the coded frame, and the Settings > Playback > Dolby
+  Vision setting (Auto/Off, per profile) withholds the node so Off plays the HDR10/HLG/SDR base
+  layer; both are described in `docs/dolby-vision.md` and unverified on the TV.
 - **The Load's `adaptiveStreaming` ceiling is derived per session (`engine::sink_envelope`), and
   it was a 4K60 constant for EVERY codec until 2026-09-03 — which on webOS 10 refused every H.264
   stream: `docs/webos10-resource-allocation.md`.** Lab-measured 2026-08-27 on release 10.3.1: the

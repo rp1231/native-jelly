@@ -3,9 +3,9 @@
 //! When a progressive (direct-play / remux) stream's link is slower than the file bitrate,
 //! Starfish's decoder/sink can drain its queues and play in slow motion rather than pausing cleanly.
 //! `ClockDebt` tracks the cumulative shortfall between wall-clock elapsed time and media-position
-//! progress, firing once debt reaches `THRESHOLD_NS` (100 ms) with slack `k = 0.05`. Whenever the
-//! application video queue holds more than 1 MiB, the link is ahead of the decoder and any
-//! accumulated debt resets.
+//! progress, firing once debt reaches `DEBT_THRESHOLD_NS` (100 ms) with slack `k = 0.05`.
+//! Whenever the application video queue holds more than 1 MiB, the link is ahead of the decoder
+//! and any accumulated debt resets.
 
 /// 5% slack (`k = 0.05`) absorbs normal 5 Hz position-callback jitter.
 const SLACK_DENOM: i64 = 20;

@@ -41,9 +41,34 @@ The client uses quietvoid's `dolby_vision` 3.4.0 Rust API, the implementation be
 libdovi and dovi_tool, with optional features disabled. For HEVC P7 with an enhancement
 layer and compatibility id 6, `packet_to_annexb` removes UNSPEC63 and nonzero-layer NALs
 and converts UNSPEC62 RPUs with `ConversionMode::To81`, as `dovi_tool -m 2` does.
-Failed RPU conversions are dropped. Profile 5 and existing single-layer Profile 8 pass
-through unchanged. FEL residual enhancement detail is discarded; the base picture and
+Failed RPU conversions are dropped. Profile 5 and existing single-layer Profile 8 are not
+converted, but their RPUs, like the converted ones, still pass the Level 5 check below.
+FEL residual enhancement detail is discarded; the base picture and
 converted dynamic metadata remain. This is not full FEL reconstruction.
+
+**Level 5 active-area offsets that cannot describe the coded frame are cleared.** Every HEVC
+RPU on the feed path (Profile 5, single-layer Profile 8, and Profile 7 after conversion) goes
+through `ff::fit_active_area`. A cropped re-encode often keeps its 16:9 master's Level 5
+letterbox offsets, which then point outside or across the smaller coded picture. The RPU is
+re-serialized with zeroed offsets (`DoviRpu::crop`) when its non-zero offsets are foreign to the
+stream's coded `width x height`: the coded frame is not 16:9, or the offsets leave no positive
+picture area, or that area's aspect ratio is outside 1:2..3:1. Once one RPU is found foreign the
+stream latches and every later RPU with non-zero offsets is cleared too, so the active area does
+not flip between frames. Preserved unchanged: all-zero offsets, an RPU without a Level 5 block,
+an RPU that does not parse, a stream whose coded size is unknown, and offsets on a 16:9 coded
+frame that leave a plausible picture. The first three clears and every 5000th are logged
+(`ff: cleared foreign DV Level 5 active area`). Host-verified only; whether the panel's picture
+changes is **unverified on the TV.**
+
+**Settings > Playback > Dolby Vision: Auto or Off, stored per profile.** Auto declares Dolby Vision when
+the configd probe confirmed support, as described above. Off gates the probed capability to
+unsupported for the presentation decision only (`DolbyVisionMode::gate`; Diagnostics still
+reports the probed answer), so no `DolbyHdrInfo` node is sent and a stream with a usable base
+layer plays it as HDR10 (PQ), HLG or SDR. A Dolby Vision profile with no cross-compatible base
+layer (Profile 5) is not direct-played under Off; it goes to the server's transcode with video
+copy forbidden, exactly as on a set without confirmed support. The
+setting is frozen into the route's decision at resolve, so changing it does not alter a play in
+progress, and it also keeps the RPU-only declaration (#7, below) from firing.
 
 Jellyfin's precise item facts gate the route before negotiation. HEVC range offers include
 `DOVIWithEL` and `DOVIWithELHDR10Plus` only on confirmed HDR10-capable panels. A confirmed
