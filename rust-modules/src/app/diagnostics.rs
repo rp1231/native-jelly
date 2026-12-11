@@ -3234,6 +3234,42 @@ mod tests {
         assert!(video.contains("declare (supported)"), "{video}");
     }
 
+    #[test]
+    fn video_row_shows_base_layer_supported_when_dolby_vision_setting_is_off() {
+        let _g = nj_base::testlock::serial();
+        let _sess = crate::catalog::session::TempSession::new("diag-dv-off");
+        struct Restore(crate::catalog::session::DolbyVisionMode);
+        impl Drop for Restore {
+            fn drop(&mut self) { crate::route::restore_dolby_vision_mode(self.0); }
+        }
+        let _restore = Restore(crate::route::dolby_vision_mode());
+        crate::route::restore_dolby_vision_mode(crate::catalog::session::DolbyVisionMode::Off);
+
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        let dovi = crate::metadata::Dovi {
+            present: true,
+            profile: 8,
+            bl_compat: 1,
+            el_present: false,
+            ..crate::metadata::Dovi::NONE
+        };
+        assert!(crate::route::set_stream_declaration_for_test(
+            &mut ps,
+            "hevc",
+            "eac3",
+            23.976,
+            dovi,
+            false,
+            nj_platform::devcaps::dv::DvCapability::Supported,
+        ));
+        let video = rows(&ps, &crate::player::Diag::default(), (0, 0, 0), 1_000)
+            .into_iter()
+            .find(|field| field.key == "Video")
+            .and_then(|field| field.val)
+            .expect("Video row");
+        assert!(video.contains("base-layer (supported)"), "{video}");
+    }
+
     /// Row keys are right-aligned into a [`FIELD_KEY_W`] gutter at the dense diagnostic size, so a
     /// translation that grows past about a dozen characters runs into the panel's edge. Every
     /// locale's keys are held to the English budget: "Conservative" and "Dolby Vision".

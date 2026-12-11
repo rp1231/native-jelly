@@ -88,6 +88,11 @@ fn every_field_readout_and_detail_fits_its_column_in_every_language() {
             check_field_section(&format!("{tag} skip_interval={interval:?}"), &playback(Quality::Original, DirectPlayMode::Auto), &mut out);
         }
         crate::route::restore_skip_interval(crate::route::SkipInterval::Seconds10);
+        for dv_mode in crate::route::DolbyVisionMode::LADDER {
+            crate::route::restore_dolby_vision_mode(dv_mode);
+            check_field_section(&format!("{tag} dolby_vision={dv_mode:?}"), &playback(Quality::Original, DirectPlayMode::Auto), &mut out);
+        }
+        crate::route::restore_dolby_vision_mode(crate::route::DolbyVisionMode::Auto);
 
         check_field_section(&format!("{tag} retry row"), &FieldListInputs { show_retry: true, ..audio(None) }, &mut out);
 

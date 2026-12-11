@@ -358,7 +358,7 @@ pub(super) fn transcode_spec<'a>(
 }
 
 
-pub(crate) use crate::catalog::session::{PlaybackQuality as Quality, DirectPlayMode, NextEpisodeMode, SkipInterval, RootBack, InstantDpadSeeking, DtsPassthrough, EpisodeNavigation, SubtitleSize, SubtitlePosition};
+pub(crate) use crate::catalog::session::{PlaybackQuality as Quality, DirectPlayMode, NextEpisodeMode, SkipInterval, RootBack, InstantDpadSeeking, DtsPassthrough, EpisodeNavigation, DolbyVisionMode, SubtitleSize, SubtitlePosition};
 
 
 /// The ladder IN ORDER, best first. The ONE place row order lives, so the picker's index mapping
@@ -852,10 +852,12 @@ pub(crate) struct ResolveEnv {
     /// force) and narrowed only by a recovery of this request. Every local gate below and the
     /// Jellyfin DeviceProfile read this value, so the two cannot disagree about one attempt.
     pub caps: std::sync::Arc<nj_platform::devcaps::Caps>,
-    /// Test-only replacement for the process cache. Capability is an explicit policy input in
-    /// regressions; no test mutates the production `OnceLock` or makes the whole host a DV set.
-    #[cfg(test)]
-    pub(super) dv_capability: Option<nj_platform::devcaps::dv::DvCapability>,
+    /// The viewer's Dolby Vision preference (`Auto` / `Off`), captured at the request so a toggle
+    /// on Settings never mutates an in-flight resolve.
+    pub dolby_vision_mode: DolbyVisionMode,
+    /// The TV's probed Dolby Vision capability, captured at the request (and overridable in tests
+    /// without mutating the process-global `OnceLock`).
+    pub(super) dv_capability: nj_platform::devcaps::dv::DvCapability,
 }
 
 
@@ -904,6 +906,25 @@ pub(super) fn source_kbps(d: &crate::metadata::Detail) -> i64 {
     match d.video.as_ref().map(|v| v.bitrate) {
         Some(b) if b > 0 => b,
         _ => d.bitrate,
+    }
+}
+
+/// Freeze the probed capability and the presentation gated by `mode` into one [`DvDecision`].
+/// `capability` keeps the probed answer for Diagnostics; `mode.gate` applies to `presentation`
+/// only.
+pub(crate) fn frozen_dv_decision(
+    mode: DolbyVisionMode,
+    probed: nj_platform::devcaps::dv::DvCapability,
+    dovi: crate::metadata::Dovi,
+    vcodec: &str,
+) -> crate::metadata::DvDecision {
+    crate::metadata::DvDecision {
+        capability: probed,
+        presentation: dovi.presentation_for_codec(
+            !crate::metadata::dv_withheld(),
+            mode.gate(probed),
+            vcodec,
+        ),
     }
 }
 
@@ -1151,20 +1172,7 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
     let dovi = plan.playing.as_ref().map(|p| p.dovi).unwrap_or_default();
     // Freeze the capability and derived presentation together. A late configd answer affects the
     // next route only; it cannot change this candidate between the gate and Starfish Load.
-    #[cfg(test)]
-    let dv_decision = match env.dv_capability {
-        Some(capability) => crate::metadata::DvDecision {
-            capability,
-            presentation: dovi.presentation_for_codec(
-                !crate::metadata::dv_withheld(),
-                capability,
-                vcodec,
-            ),
-        },
-        None => dovi.decision_now(vcodec),
-    };
-    #[cfg(not(test))]
-    let dv_decision = dovi.decision_now(vcodec);
+    let dv_decision = frozen_dv_decision(env.dolby_vision_mode, env.dv_capability, dovi, vcodec);
     let dv = dv_decision.presentation;
     let caps: &nj_platform::devcaps::Caps = &env.caps;
     let video_dp = if forced { video_feed_supported(vcodec, dv, caps) } else {

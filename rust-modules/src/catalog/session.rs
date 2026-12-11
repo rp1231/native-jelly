@@ -644,6 +644,9 @@ pub struct Session {
     pub(crate) truehd_passthrough: Option<DtsPassthrough>,
     #[serde(default, deserialize_with = "de_soft_episode_navigation", skip_serializing_if = "is_default_episode_navigation")]
     pub(crate) episode_navigation: EpisodeNavigation,
+    /// Whether to declare Dolby Vision to the TV pipeline when the set reports DV support.
+    #[serde(default, deserialize_with = "de_soft_dolby_vision_mode", skip_serializing_if = "is_default_dolby_vision_mode")]
+    pub(crate) dolby_vision_mode: DolbyVisionMode,
     /// **Device-wide ambient memory**: the last hero `UltraBlurColors` envelope Home actually
     /// rendered on this television, so a route in the Settings/first-run family that opens
     /// BEFORE Home has fetched anything this boot — first-run consent moved ahead of the
@@ -772,6 +775,8 @@ struct CanonicalSessionPreferences {
     truehd_passthrough: Option<DtsPassthrough>,
     #[serde(default, deserialize_with = "de_soft_episode_navigation", skip_serializing_if = "is_default_episode_navigation")]
     episode_navigation: EpisodeNavigation,
+    #[serde(default, deserialize_with = "de_soft_dolby_vision_mode", skip_serializing_if = "is_default_dolby_vision_mode")]
+    dolby_vision_mode: DolbyVisionMode,
     #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
     plaintext_consent: Vec<PlaintextConsent>,
     #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
@@ -816,6 +821,7 @@ impl Default for CanonicalSessionPreferences {
             dts_passthrough: DtsPassthrough::Off,
             truehd_passthrough: None,
             episode_navigation: EpisodeNavigation::On,
+            dolby_vision_mode: DolbyVisionMode::Auto,
             plaintext_consent: Vec::new(),
             server_key_pins: Vec::new(),
             audio_enhancements: crate::catalog::AudioEnhancements::NONE,
@@ -883,6 +889,7 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         dts_passthrough: session.dts_passthrough,
         truehd_passthrough: session.truehd_passthrough,
         episode_navigation: session.episode_navigation,
+        dolby_vision_mode: session.dolby_vision_mode,
         plaintext_consent: session.plaintext_consent.clone(),
         server_key_pins: session.server_key_pins.clone(),
         audio_enhancements: session.audio_enhancements,
@@ -962,6 +969,7 @@ pub(crate) fn join_canonical(
         dts_passthrough: preferences.dts_passthrough,
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
+        dolby_vision_mode: preferences.dolby_vision_mode,
         plaintext_consent: preferences.plaintext_consent,
         server_key_pins: preferences.server_key_pins,
         audio_enhancements: preferences.audio_enhancements,
@@ -1000,6 +1008,7 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         dts_passthrough: preferences.dts_passthrough,
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
+        dolby_vision_mode: preferences.dolby_vision_mode,
         plaintext_consent: preferences.plaintext_consent,
         server_key_pins: preferences.server_key_pins,
         audio_enhancements: preferences.audio_enhancements,
@@ -1502,6 +1511,33 @@ fn de_soft_truehd_passthrough<'de, D: Deserializer<'de>>(d: D) -> Result<Option<
     let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(None); };
     Ok(serde_json::from_value(v).ok())
 }
+
+/// Whether to declare Dolby Vision to the TV pipeline when the set reports DV support.
+/// `Auto` (default) preserves the probed capability; `Off` withholds DV declaration without
+/// altering the probed capability reported in Diagnostics.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DolbyVisionMode {
+    #[default]
+    Auto,
+    Off,
+}
+impl DolbyVisionMode {
+    pub(crate) const LADDER: [Self; 2] = [Self::Auto, Self::Off];
+    pub(crate) fn from_index(i: u8) -> Self { Self::LADDER.get(i as usize).copied().unwrap_or_default() }
+    pub(crate) fn index(self) -> u8 { if self == Self::Off { 1 } else { 0 } }
+    pub(crate) fn gate(self, probed: nj_platform::devcaps::dv::DvCapability) -> nj_platform::devcaps::dv::DvCapability {
+        match self {
+            Self::Auto => probed,
+            Self::Off => nj_platform::devcaps::dv::DvCapability::Unsupported,
+        }
+    }
+}
+fn de_soft_dolby_vision_mode<'de, D: Deserializer<'de>>(d: D) -> Result<DolbyVisionMode, D::Error> {
+    let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(DolbyVisionMode::default()); };
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+fn is_default_dolby_vision_mode(value: &DolbyVisionMode) -> bool { *value == DolbyVisionMode::default() }
 
 /// Install-wide playback navigation option; unknown persisted values use the safe default.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -2732,6 +2768,10 @@ impl Session {
     pub(crate) fn episode_navigation(&self) -> EpisodeNavigation { self.episode_navigation }
     pub(crate) fn with_episode_navigation(&self, value: EpisodeNavigation) -> Self {
         let mut next = self.clone(); next.episode_navigation = value; next
+    }
+    pub(crate) fn dolby_vision_mode(&self) -> DolbyVisionMode { self.dolby_vision_mode }
+    pub(crate) fn with_dolby_vision_mode(&self, value: DolbyVisionMode) -> Self {
+        let mut next = self.clone(); next.dolby_vision_mode = value; next
     }
 
     pub(crate) fn instant_dpad_seeking(&self) -> InstantDpadSeeking { self.instant_dpad_seeking }
@@ -6409,6 +6449,34 @@ mod playback_navigation_preferences_tests {
         assert!(!serde_json::to_string(&Session::default()).unwrap().contains("truehd_passthrough"));
         let junk: Session = serde_json::from_str(r#"{"dts_passthrough":"on","truehd_passthrough":7}"#).unwrap();
         assert_eq!(junk.truehd_passthrough(), DtsPassthrough::On, "an unreadable value is unset");
+    }
+
+    #[test]
+    fn dolby_vision_mode_defaults_auto_omits_gates_and_survives_the_split() {
+        use nj_platform::devcaps::dv::DvCapability;
+        assert_eq!(DolbyVisionMode::LADDER, [DolbyVisionMode::Auto, DolbyVisionMode::Off]);
+        assert_eq!(DolbyVisionMode::from_index(0), DolbyVisionMode::Auto);
+        assert_eq!(DolbyVisionMode::from_index(1), DolbyVisionMode::Off);
+        assert_eq!(DolbyVisionMode::from_index(99), DolbyVisionMode::Auto);
+        assert_eq!(DolbyVisionMode::Auto.index(), 0);
+        assert_eq!(DolbyVisionMode::Off.index(), 1);
+        assert_eq!(DolbyVisionMode::Auto.gate(DvCapability::Supported), DvCapability::Supported);
+        assert_eq!(DolbyVisionMode::Auto.gate(DvCapability::Unsupported), DvCapability::Unsupported);
+        assert_eq!(DolbyVisionMode::Auto.gate(DvCapability::Unknown), DvCapability::Unknown);
+        assert_eq!(DolbyVisionMode::Off.gate(DvCapability::Supported), DvCapability::Unsupported);
+        assert_eq!(DolbyVisionMode::Off.gate(DvCapability::Unknown), DvCapability::Unsupported);
+
+        for raw in ["null", "42", "\"future\"", "true"] {
+            let s: Session = serde_json::from_str(&format!("{{\"dolby_vision_mode\":{raw}}}")).unwrap();
+            assert_eq!(s.dolby_vision_mode(), DolbyVisionMode::Auto, "{raw}");
+        }
+        assert!(!serde_json::to_string(&Session::default()).unwrap().contains("dolby_vision_mode"));
+        let s = Session::default().with_dolby_vision_mode(DolbyVisionMode::Off);
+        let (public, protected) = split_canonical(&s).unwrap();
+        for restored in [join_canonical(&public, &protected).unwrap(), public_session(&public),
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap()] {
+            assert_eq!(restored.dolby_vision_mode(), DolbyVisionMode::Off);
+        }
     }
 
     #[test]

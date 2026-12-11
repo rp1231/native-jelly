@@ -6,8 +6,9 @@
 
 use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DvCapability {
+    #[default]
     Unknown,
     Supported,
     Unsupported,
