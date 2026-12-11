@@ -644,9 +644,21 @@ pub struct Session {
     pub(crate) truehd_passthrough: Option<DtsPassthrough>,
     #[serde(default, deserialize_with = "de_soft_episode_navigation", skip_serializing_if = "is_default_episode_navigation")]
     pub(crate) episode_navigation: EpisodeNavigation,
-    /// Whether to declare Dolby Vision to the TV pipeline when the set reports DV support.
+    /// **The install-wide Dolby Vision choice builds before issue #3 kept** — read-only now. The
+    /// setting is per profile ([`Session::dolby_vision_modes`]); this legacy value is the answer
+    /// for every profile that has not chosen since, so an install that turned Dolby Vision off
+    /// keeps it off for everybody until someone chooses. Nothing writes it any more; it is kept
+    /// (and re-saved) so that migration never has to guess which profile the old choice was.
     #[serde(default, deserialize_with = "de_soft_dolby_vision_mode", skip_serializing_if = "is_default_dolby_vision_mode")]
     pub(crate) dolby_vision_mode: DolbyVisionMode,
+    /// **Whether to declare Dolby Vision to the TV pipeline**, per profile (issue #3): one person
+    /// can turn it off without turning it off for everybody else on the television. Keyed by
+    /// [`current_profile_key`] like [`Session::library_sorts`]; read through
+    /// [`Session::dolby_vision_mode_for`], which falls back to the legacy
+    /// [`Session::dolby_vision_mode`]. Soft-parsed like every list in this struct, and omitted
+    /// while empty so a session nobody touched serializes exactly as before.
+    #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dolby_vision_modes: Vec<ProfileDolbyVision>,
     /// **Device-wide ambient memory**: the last hero `UltraBlurColors` envelope Home actually
     /// rendered on this television, so a route in the Settings/first-run family that opens
     /// BEFORE Home has fetched anything this boot — first-run consent moved ahead of the
@@ -778,6 +790,8 @@ struct CanonicalSessionPreferences {
     #[serde(default, deserialize_with = "de_soft_dolby_vision_mode", skip_serializing_if = "is_default_dolby_vision_mode")]
     dolby_vision_mode: DolbyVisionMode,
     #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
+    dolby_vision_modes: Vec<ProfileDolbyVision>,
+    #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
     plaintext_consent: Vec<PlaintextConsent>,
     #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
     server_key_pins: Vec<ServerKeyPin>,
@@ -822,6 +836,7 @@ impl Default for CanonicalSessionPreferences {
             truehd_passthrough: None,
             episode_navigation: EpisodeNavigation::On,
             dolby_vision_mode: DolbyVisionMode::Auto,
+            dolby_vision_modes: Vec::new(),
             plaintext_consent: Vec::new(),
             server_key_pins: Vec::new(),
             audio_enhancements: crate::catalog::AudioEnhancements::NONE,
@@ -890,6 +905,7 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         truehd_passthrough: session.truehd_passthrough,
         episode_navigation: session.episode_navigation,
         dolby_vision_mode: session.dolby_vision_mode,
+        dolby_vision_modes: session.dolby_vision_modes.clone(),
         plaintext_consent: session.plaintext_consent.clone(),
         server_key_pins: session.server_key_pins.clone(),
         audio_enhancements: session.audio_enhancements,
@@ -970,6 +986,7 @@ pub(crate) fn join_canonical(
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
         dolby_vision_mode: preferences.dolby_vision_mode,
+        dolby_vision_modes: preferences.dolby_vision_modes,
         plaintext_consent: preferences.plaintext_consent,
         server_key_pins: preferences.server_key_pins,
         audio_enhancements: preferences.audio_enhancements,
@@ -1009,6 +1026,7 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
         dolby_vision_mode: preferences.dolby_vision_mode,
+        dolby_vision_modes: preferences.dolby_vision_modes,
         plaintext_consent: preferences.plaintext_consent,
         server_key_pins: preferences.server_key_pins,
         audio_enhancements: preferences.audio_enhancements,
@@ -1538,6 +1556,20 @@ fn de_soft_dolby_vision_mode<'de, D: Deserializer<'de>>(d: D) -> Result<DolbyVis
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
 fn is_default_dolby_vision_mode(value: &DolbyVisionMode) -> bool { *value == DolbyVisionMode::default() }
+
+/// One profile's Dolby Vision choice. See [`Session::dolby_vision_modes`].
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct ProfileDolbyVision {
+    /// The profile key ([`current_profile_key`]); empty for the owner with no Home selection —
+    /// [`LastLibrary`]'s convention.
+    pub(crate) user: String,
+    /// An unreadable value is Auto, as the install-wide value always softened.
+    #[serde(deserialize_with = "de_soft_dolby_vision_mode")]
+    pub(crate) mode: DolbyVisionMode,
+    #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
+    pub(crate) extensions: OpaqueExtensions,
+}
 
 /// Install-wide playback navigation option; unknown persisted values use the safe default.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -2769,9 +2801,23 @@ impl Session {
     pub(crate) fn with_episode_navigation(&self, value: EpisodeNavigation) -> Self {
         let mut next = self.clone(); next.episode_navigation = value; next
     }
-    pub(crate) fn dolby_vision_mode(&self) -> DolbyVisionMode { self.dolby_vision_mode }
-    pub(crate) fn with_dolby_vision_mode(&self, value: DolbyVisionMode) -> Self {
-        let mut next = self.clone(); next.dolby_vision_mode = value; next
+    /// One profile's Dolby Vision choice: its own record, else the legacy install-wide value
+    /// (Auto unless a pre-#3 build saved Off).
+    pub(crate) fn dolby_vision_mode_for(&self, user: &str) -> DolbyVisionMode {
+        self.dolby_vision_modes.iter().find(|m| m.user == user).map_or(self.dolby_vision_mode, |m| m.mode)
+    }
+    /// Record one profile's choice, leaving every other profile's alone — a method for
+    /// [`Session::set_recents_for`]'s reason. Always an explicit record, Auto included: the legacy
+    /// fallback may be Off, so an absent record does not mean Auto.
+    pub(crate) fn with_dolby_vision_mode_for(&self, user: &str, value: DolbyVisionMode) -> Self {
+        let mut next = self.clone();
+        match next.dolby_vision_modes.iter_mut().find(|m| m.user == user) {
+            Some(slot) => slot.mode = value,
+            None => next.dolby_vision_modes.push(ProfileDolbyVision {
+                user: user.to_string(), mode: value, extensions: Default::default(),
+            }),
+        }
+        next
     }
 
     pub(crate) fn instant_dpad_seeking(&self) -> InstantDpadSeeking { self.instant_dpad_seeking }
@@ -3152,6 +3198,7 @@ pub(crate) fn adopt_unscoped_profile(s: &Session, key: &str) -> Option<Session> 
     adopt!(last_library);
     adopt!(library_sorts);
     adopt!(subtitle_offsets);
+    adopt!(dolby_vision_modes);
     moved.then_some(next)
 }
 
@@ -6468,15 +6515,78 @@ mod playback_navigation_preferences_tests {
 
         for raw in ["null", "42", "\"future\"", "true"] {
             let s: Session = serde_json::from_str(&format!("{{\"dolby_vision_mode\":{raw}}}")).unwrap();
-            assert_eq!(s.dolby_vision_mode(), DolbyVisionMode::Auto, "{raw}");
+            assert_eq!(s.dolby_vision_mode_for("u-a"), DolbyVisionMode::Auto, "{raw}");
         }
-        assert!(!serde_json::to_string(&Session::default()).unwrap().contains("dolby_vision_mode"));
-        let s = Session::default().with_dolby_vision_mode(DolbyVisionMode::Off);
+        let fresh = serde_json::to_string(&Session::default()).unwrap();
+        assert!(!fresh.contains("dolby_vision_mode"), "a session nobody touched grows no key: {fresh}");
+        let s = Session::default().with_dolby_vision_mode_for("u-a", DolbyVisionMode::Off);
         let (public, protected) = split_canonical(&s).unwrap();
         for restored in [join_canonical(&public, &protected).unwrap(), public_session(&public),
             serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap()] {
-            assert_eq!(restored.dolby_vision_mode(), DolbyVisionMode::Off);
+            assert_eq!(restored.dolby_vision_mode_for("u-a"), DolbyVisionMode::Off);
+            assert_eq!(restored.dolby_vision_mode_for("u-b"), DolbyVisionMode::Auto);
         }
+    }
+
+    /// Issue #3: turning Dolby Vision Off on one profile leaves every other profile on its own
+    /// value, and each profile's choice survives a save and a reload.
+    #[test]
+    fn dolby_vision_mode_is_kept_per_profile() {
+        let s = Session::default()
+            .with_dolby_vision_mode_for("u-a", DolbyVisionMode::Off)
+            .with_dolby_vision_mode_for("jf-b", DolbyVisionMode::Auto)
+            .with_dolby_vision_mode_for("", DolbyVisionMode::Off);
+        assert_eq!(s.dolby_vision_mode_for("u-a"), DolbyVisionMode::Off);
+        assert_eq!(s.dolby_vision_mode_for("jf-b"), DolbyVisionMode::Auto);
+        assert_eq!(s.dolby_vision_mode_for(""), DolbyVisionMode::Off, "the owner is a profile too");
+        assert_eq!(s.dolby_vision_mode_for("u-never"), DolbyVisionMode::Auto, "no record reads Auto");
+        // Re-choosing replaces the profile's record rather than appending beside it.
+        let s = s.with_dolby_vision_mode_for("u-a", DolbyVisionMode::Auto);
+        assert_eq!(s.dolby_vision_mode_for("u-a"), DolbyVisionMode::Auto);
+        assert_eq!(s.dolby_vision_modes.iter().filter(|m| m.user == "u-a").count(), 1);
+        assert_eq!(s.dolby_vision_mode_for(""), DolbyVisionMode::Off, "the other records are untouched");
+
+        let back: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        for user in ["u-a", "jf-b", "", "u-never"] {
+            assert_eq!(back.dolby_vision_mode_for(user), s.dolby_vision_mode_for(user), "{user:?}");
+        }
+    }
+
+    /// A session written before the setting was per profile kept ONE install-wide value. It stays
+    /// the answer for every profile that has not chosen since — so an install that turned Dolby
+    /// Vision off keeps it off for everybody until someone chooses — and a profile's own choice
+    /// wins over it. Unreadable records soften to Auto, as the install-wide value always did.
+    #[test]
+    fn a_legacy_install_wide_dolby_vision_mode_is_the_default_for_profiles_that_never_chose() {
+        let legacy: Session = serde_json::from_str(r#"{"dolby_vision_mode":"off"}"#).unwrap();
+        assert_eq!(legacy.dolby_vision_mode_for("u-a"), DolbyVisionMode::Off);
+        assert_eq!(legacy.dolby_vision_mode_for(""), DolbyVisionMode::Off);
+        let chose = legacy.with_dolby_vision_mode_for("u-a", DolbyVisionMode::Auto);
+        assert_eq!(chose.dolby_vision_mode_for("u-a"), DolbyVisionMode::Auto, "an own choice wins");
+        assert_eq!(chose.dolby_vision_mode_for("u-b"), DolbyVisionMode::Off, "others keep the legacy value");
+        let back: Session = serde_json::from_str(&serde_json::to_string(&chose).unwrap()).unwrap();
+        assert_eq!(back.dolby_vision_mode_for("u-a"), DolbyVisionMode::Auto);
+        assert_eq!(back.dolby_vision_mode_for("u-b"), DolbyVisionMode::Off);
+
+        let junk: Session = serde_json::from_str(
+            r#"{"dolby_vision_mode":"off","dolby_vision_modes":[{"user":"u-a","mode":"future"},7,{"user":"u-c","mode":"off"}]}"#,
+        ).unwrap();
+        assert_eq!(junk.dolby_vision_mode_for("u-a"), DolbyVisionMode::Auto, "an unreadable mode is Auto");
+        assert_eq!(junk.dolby_vision_mode_for("u-c"), DolbyVisionMode::Off, "a bad neighbour costs only itself");
+        let junk: Session = serde_json::from_str(r#"{"dolby_vision_modes":"garbage"}"#).unwrap();
+        assert_eq!(junk.dolby_vision_mode_for("u-a"), DolbyVisionMode::Auto);
+    }
+
+    /// A Jellyfin install that kept its single user under the empty key hands that user's Dolby
+    /// Vision choice over with the rest of its history.
+    #[test]
+    fn adopting_the_unscoped_profile_carries_its_dolby_vision_choice() {
+        let s = Session::default().with_dolby_vision_mode_for("", DolbyVisionMode::Off);
+        let adopted = adopt_unscoped_profile(&s, "jf-1").expect("moved");
+        assert_eq!(adopted.dolby_vision_mode_for("jf-1"), DolbyVisionMode::Off);
+        let own = s.with_dolby_vision_mode_for("jf-1", DolbyVisionMode::Auto);
+        let kept = adopt_unscoped_profile(&own, "jf-1").map_or(own.clone(), |n| n);
+        assert_eq!(kept.dolby_vision_mode_for("jf-1"), DolbyVisionMode::Auto, "never overwrites an own choice");
     }
 
     #[test]

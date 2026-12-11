@@ -2585,7 +2585,6 @@ pub(crate) fn follow_auth_landing(pages: &mut Dispatcher<AppHost>, bridge: &mut 
             crate::dev::playback_quality_override().unwrap_or_else(|| saved.playback_quality()),
         );
         crate::route::restore_direct_play_mode(saved.direct_play_mode());
-        crate::route::restore_dolby_vision_mode(saved.dolby_vision_mode());
         crate::route::restore_subtitle_size(saved.subtitle_size());
         crate::route::restore_subtitle_position(saved.subtitle_position());
         crate::route::restore_next_episode_mode(saved.next_episode_mode());

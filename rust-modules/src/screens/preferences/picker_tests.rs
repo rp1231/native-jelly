@@ -268,6 +268,36 @@ fn ok_on_the_checked_size_after_a_failed_write_retries_the_write() {
     crate::route::restore_subtitle_position(position);
 }
 
+/// Issue #3: the Dolby Vision picker reads and writes the ACTIVE profile's choice. Off picked
+/// while A watches is checked when A opens it again, and B — who never chose — still opens on Auto.
+#[test]
+fn the_dolby_vision_picker_writes_the_active_profiles_choice() {
+    let _serial = nj_base::testlock::serial();
+    let session = crate::catalog::session::TempSession::new("picker-dv-per-profile");
+    let off = DolbyVisionMode::LADDER.iter().position(|m| *m == DolbyVisionMode::Off).unwrap() as u32;
+    let auto = DolbyVisionMode::LADDER.iter().position(|m| *m == DolbyVisionMode::Auto).unwrap() as u32;
+
+    session.watching("u-a");
+    let mut page = PickerPage::new(EntryId(0), PickerKind::DolbyVision);
+    assert_eq!(page.state.checked, auto, "nobody chose yet: Auto");
+    let emitted = drive(&mut page, ScreenEvent::Activate(off), off);
+    let (value, reply) = emitted.into_iter().find_map(|e| match e.fx {
+        Fx::App(AppFx::Preferences(PreferenceCmd::DolbyVision { value, reply })) => Some((value, reply)),
+        _ => None,
+    }).expect("a Dolby Vision command");
+    assert_eq!(value, DolbyVisionMode::Off);
+    // What `app::preferences` runs for the command on the storage worker.
+    reply.send(crate::route::set_dolby_vision_mode(value)).unwrap();
+    assert!(popped(&drive(&mut page, tick(), off)), "pops on the durable receipt");
+
+    session.watching("u-b");
+    assert_eq!(PickerPage::new(EntryId(0), PickerKind::DolbyVision).state.checked, auto,
+        "another profile is untouched");
+    session.watching("u-a");
+    assert_eq!(PickerPage::new(EntryId(0), PickerKind::DolbyVision).state.checked, off,
+        "the profile that chose keeps its choice");
+}
+
 /// Subtitle size and position are LOCAL per-television settings. Opening their picker must not
 /// start the Jellyfin preferences load (whose failure puts the Audio page's Retry row under the cursor),
 /// must not read as the Audio & Subtitles page, and must not carry the account note.

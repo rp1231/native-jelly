@@ -3238,12 +3238,7 @@ mod tests {
     fn video_row_shows_base_layer_supported_when_dolby_vision_setting_is_off() {
         let _g = nj_base::testlock::serial();
         let _sess = crate::catalog::session::TempSession::new("diag-dv-off");
-        struct Restore(crate::catalog::session::DolbyVisionMode);
-        impl Drop for Restore {
-            fn drop(&mut self) { crate::route::restore_dolby_vision_mode(self.0); }
-        }
-        let _restore = Restore(crate::route::dolby_vision_mode());
-        crate::route::restore_dolby_vision_mode(crate::catalog::session::DolbyVisionMode::Off);
+        assert!(crate::route::set_dolby_vision_mode(crate::catalog::session::DolbyVisionMode::Off));
 
         let mut ps = crate::route::PlaybackSession::IDLE;
         let dovi = crate::metadata::Dovi {

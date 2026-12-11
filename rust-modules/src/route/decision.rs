@@ -9483,19 +9483,24 @@ pub(crate) fn set_instant_dpad_seeking(value: InstantDpadSeeking) -> bool {
     saved
 }
 
-/// Cached after durable storage; no session IO occurs on the route/preview path.
-static DOLBY_VISION_MODE: AtomicU8 = AtomicU8::new(0);
-pub(crate) fn dolby_vision_mode() -> DolbyVisionMode { DolbyVisionMode::from_index(DOLBY_VISION_MODE.load(Ordering::Relaxed)) }
-pub(crate) fn restore_dolby_vision_mode(value: DolbyVisionMode) {
-    #[cfg(test)]
-    nj_base::testlock::assert_held("playback navigation preference");
-    DOLBY_VISION_MODE.store(value.index(), Ordering::Relaxed);
+/// The ACTIVE profile's Dolby Vision choice (issue #3) — what a play attempt freezes and what the
+/// preview shows. Per profile, so it is read from the session's cached snapshot ([`peek`], no
+/// IO) under [`current_profile_key`] rather than cached here: a profile switch then answers the
+/// new profile's value with nothing to republish, as pins and library sorts do.
+///
+/// [`peek`]: crate::catalog::session::peek
+/// [`current_profile_key`]: crate::catalog::session::current_profile_key
+pub(crate) fn dolby_vision_mode() -> DolbyVisionMode {
+    crate::catalog::session::peek()
+        .dolby_vision_mode_for(&crate::catalog::session::current_profile_key())
 }
+/// Record the active profile's choice; `true` once it is durable.
 pub(crate) fn set_dolby_vision_mode(value: DolbyVisionMode) -> bool {
-    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_dolby_vision_mode(value)))
+    let user = crate::catalog::session::current_profile_key();
+    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_dolby_vision_mode_for(&user, value)))
         .is_some_and(|write| matches!(write.classify(),
             crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
-    if saved { restore_dolby_vision_mode(value); nj_machine::idle::invalidate(); }
+    if saved { nj_machine::idle::invalidate(); }
     saved
 }
 
@@ -9615,13 +9620,11 @@ mod playback_navigation_settings_tests {
     fn dolby_vision_mode_gates_preview_and_stream_declaration() {
         let _g = nj_base::testlock::serial();
         let _session = crate::catalog::session::TempSession::new("dv-mode-gate");
-        struct Restore(DolbyVisionMode);
-        impl Drop for Restore { fn drop(&mut self) { restore_dolby_vision_mode(self.0); } }
-        let _restore = Restore(dolby_vision_mode());
 
         assert!(set_dolby_vision_mode(DolbyVisionMode::Off));
         assert_eq!(dolby_vision_mode(), DolbyVisionMode::Off);
-        assert_eq!(crate::catalog::session::load().dolby_vision_mode(), DolbyVisionMode::Off);
+        let profile = crate::catalog::session::current_profile_key();
+        assert_eq!(crate::catalog::session::load().dolby_vision_mode_for(&profile), DolbyVisionMode::Off);
 
         let p8 = crate::metadata::Dovi { present: true, profile: 8, bl_compat: 1, ..crate::metadata::Dovi::NONE };
         let mut ps = crate::route::PlaybackSession::IDLE;
@@ -9635,6 +9638,36 @@ mod playback_navigation_settings_tests {
         assert!(!set_stream_declaration_for_test(
             &mut ps, "hevc", "eac3", 23.976, p5, false, nj_platform::devcaps::dv::DvCapability::Supported,
         ));
+    }
+
+    /// Issue #3: the setting is the ACTIVE profile's. Off on one profile leaves another on Auto,
+    /// and what a play attempt freezes follows whoever is watching now — including after a switch
+    /// back — and each profile's choice is what the stored session says.
+    #[test]
+    fn dolby_vision_mode_follows_the_active_profile() {
+        let _g = nj_base::testlock::serial();
+        let session = crate::catalog::session::TempSession::new("dv-mode-per-profile");
+        let p5 = crate::metadata::Dovi { present: true, profile: 5, bl_compat: 0, ..crate::metadata::Dovi::NONE };
+        let declares = || set_stream_declaration_for_test(&mut { crate::route::PlaybackSession::IDLE }, "hevc", "eac3",
+            23.976, p5, false, nj_platform::devcaps::dv::DvCapability::Supported);
+
+        session.watching("u-a");
+        assert!(set_dolby_vision_mode(DolbyVisionMode::Off));
+        assert_eq!(dolby_vision_mode(), DolbyVisionMode::Off);
+        assert!(!declares(), "A's Off withholds the declaration");
+
+        session.watching("u-b");
+        assert_eq!(dolby_vision_mode(), DolbyVisionMode::Auto, "B never chose: Auto");
+        assert!(declares(), "B's play attempt still declares Dolby Vision");
+        assert!(set_dolby_vision_mode(DolbyVisionMode::Off));
+        assert!(set_dolby_vision_mode(DolbyVisionMode::Auto));
+
+        session.watching("u-a");
+        assert_eq!(dolby_vision_mode(), DolbyVisionMode::Off, "switching back answers A's value");
+
+        let stored = crate::catalog::session::load();
+        assert_eq!(stored.dolby_vision_mode_for("u-a"), DolbyVisionMode::Off);
+        assert_eq!(stored.dolby_vision_mode_for("u-b"), DolbyVisionMode::Auto);
     }
 }
 

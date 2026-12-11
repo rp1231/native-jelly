@@ -55,6 +55,8 @@ fn check_field_section(tag: &str, inputs: &FieldListInputs<'_>, out: &mut Vec<St
 #[test]
 fn every_field_readout_and_detail_fits_its_column_in_every_language() {
     let _serial = nj_base::testlock::serial(); // Subtitle Size/Position read the route globals below
+    // The Dolby Vision row reads the active profile's choice from the session.
+    let _session = crate::catalog::session::TempSession::new("pref-text-fit-dv");
     let mut out = Vec::new();
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
@@ -89,10 +91,9 @@ fn every_field_readout_and_detail_fits_its_column_in_every_language() {
         }
         crate::route::restore_skip_interval(crate::route::SkipInterval::Seconds10);
         for dv_mode in crate::route::DolbyVisionMode::LADDER {
-            crate::route::restore_dolby_vision_mode(dv_mode);
+            assert!(crate::route::set_dolby_vision_mode(dv_mode));
             check_field_section(&format!("{tag} dolby_vision={dv_mode:?}"), &playback(Quality::Original, DirectPlayMode::Auto), &mut out);
         }
-        crate::route::restore_dolby_vision_mode(crate::route::DolbyVisionMode::Auto);
 
         check_field_section(&format!("{tag} retry row"), &FieldListInputs { show_retry: true, ..audio(None) }, &mut out);
 
