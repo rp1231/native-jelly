@@ -36,7 +36,6 @@ pub(crate) const SIDECAR_MAX_BYTES: usize = 4 * 1024 * 1024;
 mod timeline;
 pub(crate) mod capabilities; // what this client plays: device decoders ∩ pipeline limits, beneath the DeviceProfile
 mod transcoder;
-pub(crate) use transcoder::query_box;
 
 // The server's self-description (version + Plex Pass tristate), refreshed by `install` on every
 // session path. pub(crate) because it is a DIAGNOSTICS surface with readers outside this layer
@@ -88,6 +87,7 @@ pub(crate) use client::ArtFetch;
 pub(crate) use client::JsonDeadlineOutcome;
 // The one percent-encoder (RFC 3986 unreserved passthrough) — see its doc.
 pub(crate) use client::urlenc_str;
+pub(crate) use client::query_box;
 // The one link/IP ⇄ u8 encode/decode pair — shared by `Client`'s own atomics and
 // `player::report`'s packed attempt snapshot, so the two never keep a private copy each.
 pub(crate) use client::{decode_ip, decode_link, encode_ip, encode_link};
