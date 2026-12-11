@@ -2203,6 +2203,8 @@ mod step_ladder_tests {
         press(&mut page, SDLK_UP, 0, Edge::Down);
         assert_eq!(page.hud.nav.focus, 0, "control row has nothing above: hides+reparks");
         press(&mut page, SDLK_DOWN, 0, Edge::Down);
+        assert_eq!(page.hud.nav.focus, 0, "the first Down reveals the hidden HUD");
+        press(&mut page, SDLK_DOWN, 0, Edge::Down);
         assert_eq!(page.hud.nav.focus, 2, "scrubber -> tabs");
         press(&mut page, SDLK_DOWN, 0, Edge::Down);
         assert_eq!(page.hud.nav.focus, 2, "tabs has nothing below: stays");
@@ -2568,7 +2570,9 @@ mod scrub_ownership_tests {
                 assert_eq!(page.scrub.ns, DEFAULT_HOP);
                 key(&mut page, consts::WCODE_REWIND, Edge::Repeat, 1_150);
             } else {
+                // The transport is on screen again when the press samples it.
                 page.hud.until = 5_000;
+                page.hud.dismissed = false;
                 key(&mut page, SDLK_RIGHT, Edge::Down, 1_100);
                 assert_eq!(page.scrub.ns, 2 * DEFAULT_HOP);
             }
@@ -2597,7 +2601,8 @@ mod scrub_ownership_tests {
     #[test]
     fn instant_dpad_is_opt_in_and_never_arms_a_repeat_or_release_seek() {
         let _g = nj_base::testlock::serial();
-        let _f = Fixture::new(true);
+        // Playing, so the transport is hidden when each press samples it.
+        let _f = Fixture::new(false);
         let _i = player_hud::SkipIntervalGuard::set(crate::catalog::session::SkipInterval::Seconds10);
         struct Restore(crate::route::InstantDpadSeeking);
         impl Drop for Restore { fn drop(&mut self) { crate::route::restore_instant_dpad_seeking(self.0); } }

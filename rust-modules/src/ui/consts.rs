@@ -446,7 +446,7 @@ pub fn page_dir(sym: c_uint, wcode: c_uint) -> Option<c_int> {
 /// global key ladder must produce no global side effect*, and this is its guard.
 ///
 /// **Five sources in a lab build, four in every other, because the map has never been one:**
-/// 1. [`classify`] — each action key. The pointer-hide notification has no action.
+/// 1. [`classify`] — every named [`Key`].
 /// 2. **The Lab Diagnostics trigger** ([`nj_platform::labcfg::is_trigger_key`]) — a key this build really
 ///    does bind, read from `lab.json` rather than written here. `false` at COMPILE time in every
 ///    build without the `lab-diagnostics` feature, which is every build anyone can install. It has
@@ -482,7 +482,7 @@ pub fn is_bound(sym: c_uint, wcode: c_uint) -> bool {
 
 /// Binding lookup without the loop-owned lab shortcut.
 pub(crate) fn is_remote_bound(sym: c_uint, wcode: c_uint) -> bool {
-    !matches!(classify(sym, wcode), Key::Other | Key::PointerHidden)
+    classify(sym, wcode) != Key::Other
         || page_dir(sym, wcode).is_some()
         || sym == SDLK_BACKSPACE
         || sym == SDLK_CLEAR
