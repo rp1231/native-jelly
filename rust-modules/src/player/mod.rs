@@ -18,8 +18,31 @@
 //! rest of that release (gate, retire, ACB plane, D1, `destroy_window`) stays on the main thread,
 //! and `sink()` answers a no-op sink to every other main-thread verb until it is done.
 #![allow(non_upper_case_globals)]
+/// Which rebuffer hold policy applies to the current playback route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoldRoute {
+    SegmentedHls,
+    ProgressiveOriginal,
+    Unheld,
+}
+
+impl HoldRoute {
+    pub(crate) fn of(segmented_hls: bool, preview: bool, progressive_original: bool) -> Self {
+        if preview {
+            Self::Unheld
+        } else if segmented_hls {
+            Self::SegmentedHls
+        } else if progressive_original {
+            Self::ProgressiveOriginal
+        } else {
+            Self::Unheld
+        }
+    }
+}
+
 pub(crate) mod adapter;
 pub(crate) mod claim_hold;
+pub(crate) mod clock_debt;
 pub(crate) mod ass_timing; // subtitle event windows and conservative animation detection
 pub(crate) mod ass_perf; // worker/render cost, publication/upload bytes and job counters
 pub(crate) mod ass; // pinned libass worker and immutable rendered frames
@@ -2222,7 +2245,29 @@ fn source_fps_milli(h: &[u8]) -> Option<i64> {
 /// Player machine's frame tick (`machine::Player::set_now`, spec §4.1), which is the loop's own
 /// `fr.now` and therefore cannot disagree with the frame it belongs to. The remaining readers are
 /// the pump's silence watchdog and the host clock sink, both inside this module.
+#[cfg(all(test, feature = "hostsim"))]
+static VCLOCK_TEST_OVERRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(all(test, feature = "hostsim"))]
+static VCLOCK_TEST_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(test, feature = "hostsim"))]
+pub(crate) fn set_vclock_for_test(now_ms: Option<u32>) {
+    match now_ms {
+        Some(ms) => {
+            VCLOCK_TEST_OVERRIDE.store(ms, Relaxed);
+            VCLOCK_TEST_ARMED.store(true, std::sync::atomic::Ordering::Release);
+        }
+        None => {
+            VCLOCK_TEST_ARMED.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 fn vclock_ms() -> u32 {
+    #[cfg(all(test, feature = "hostsim"))]
+    if VCLOCK_TEST_ARMED.load(std::sync::atomic::Ordering::Acquire) {
+        return VCLOCK_TEST_OVERRIDE.load(Relaxed);
+    }
     use std::sync::OnceLock;
     use std::time::Instant;
     static T0: OnceLock<Instant> = OnceLock::new();
@@ -2421,6 +2466,7 @@ fn sf_on_event_inner(ty: c_int, num: i64, s: *const c_char, scope: shared::Event
             num - SHARED.pts_shift.load(Relaxed) + SHARED.disp_base.load(Relaxed),
             Relaxed,
         );
+        SHARED.note_native_position(num, t);
     }
     if s.is_null() {
         return;
@@ -2529,6 +2575,16 @@ mod tests {
     // refusal retiring on route exit) is exercised by
     // `native_failure_regressions::jail_refusal_enters_error_without_engine_and_retires_on_exit`
     // below, against the real `ps.jail_load_blocked`-based gate in `engine.rs` — see that test.
+
+    #[test]
+    fn hold_route_truth_table() {
+        assert_eq!(HoldRoute::of(true, true, false), HoldRoute::Unheld);
+        assert_eq!(HoldRoute::of(false, true, true), HoldRoute::Unheld);
+        assert_eq!(HoldRoute::of(true, false, false), HoldRoute::SegmentedHls);
+        assert_eq!(HoldRoute::of(true, false, true), HoldRoute::SegmentedHls);
+        assert_eq!(HoldRoute::of(false, false, true), HoldRoute::ProgressiveOriginal);
+        assert_eq!(HoldRoute::of(false, false, false), HoldRoute::Unheld);
+    }
 
     #[test]
     fn forced_runtime_failures_keep_the_cause_and_explain_how_to_leave_force() {

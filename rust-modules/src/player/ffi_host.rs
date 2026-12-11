@@ -76,6 +76,9 @@ use std::sync::{Condvar, Mutex};
 const FEED_ERROR: c_char = b'e' as c_char;
 /// `sf_feed`'s acceptance code.
 const FEED_OK: c_char = b'O' as c_char;
+/// `sf_feed`'s backpressure code, answered only when a test asks ([`refuse_feed_lane_for_test`]).
+#[cfg(test)]
+const FEED_BUFFER_FULL: c_char = b'B' as c_char;
 
 /// How often the sink reports a position, milliseconds.
 ///
@@ -104,6 +107,17 @@ pub(super) static FORCE_PLAY_RESULT: AtomicI32 = AtomicI32::new(i32::MIN);
 pub(super) static PLAY_CALLS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(super) static FORCE_PAUSE_RESULT: AtomicI32 = AtomicI32::new(i32::MIN);
+/// The lane `sf_feed` answers `BufferFull` for ([`refuse_feed_lane_for_test`]); `i32::MIN` is none.
+#[cfg(test)]
+static FEED_REFUSED_LANE: AtomicI32 = AtomicI32::new(i32::MIN);
+
+/// Make the host sink answer `BufferFull` to every AU of one lane (`es_data`: 1 video, 2 audio), as
+/// a pipeline whose own buffer is full does, so that lane's AU queue is not drained. `None` restores
+/// the sink. Cleared by [`reset_native_lifecycle_for_test`]. Test-only.
+#[cfg(test)]
+pub(crate) fn refuse_feed_lane_for_test(es_data: Option<c_int>) {
+    FEED_REFUSED_LANE.store(es_data.unwrap_or(i32::MIN), Relaxed);
+}
 
 /// Every millis `sf_seek_ms` was called with, in order (#568): what a test reads to prove a
 /// direct-play seek went through LG's public `Seek` and landed where the keyframe did.
@@ -313,6 +327,12 @@ static NATIVE_UNLOAD_COMPLETED: AtomicBool = AtomicBool::new(false);
 static LIFECYCLE_BLOCKED: AtomicBool = AtomicBool::new(false);
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static TICKING: AtomicBool = AtomicBool::new(false);
+static TICKER_HUSHED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn hush_ticker_for_test(hush: bool) {
+    TICKER_HUSHED.store(hush, Relaxed);
+}
 /// Presentation position at the moment the clock last started running, in FED-PTS space.
 static BASE_NS: AtomicI64 = AtomicI64::new(0);
 /// `SDL_GetTicks`-equivalent wall clock at that same moment.
@@ -429,6 +449,7 @@ pub(super) fn reset_native_lifecycle_for_test() {
     OBJECT_READY.store(false, Relaxed);
     LOADED.store(false, Relaxed);
     LOAD_IN_FLIGHT.store(false, Relaxed);
+    FEED_REFUSED_LANE.store(i32::MIN, Relaxed);
     IN_FLIGHT_CALLS.store(0, Relaxed);
     *IN_FLIGHT_VERB.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *HOLD_LOAD.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
@@ -528,7 +549,7 @@ impl Clock {
                 if !LOADED.load(Relaxed) {
                     continue;
                 }
-                if PLAYING.load(Relaxed) {
+                if !TICKER_HUSHED.load(Relaxed) && PLAYING.load(Relaxed) {
                     report_position(Clock::position_ns());
                 }
             });
@@ -755,12 +776,18 @@ unsafe fn sf_send_segment() -> c_int {
 /// Always `'O'`. `'B'` (BufferFull) is the real pipeline's own backpressure, and the sink has no
 /// buffer to fill — the app's backpressure is upstream, in the AU queues' byte caps and the
 /// feed-ahead throttle, and those are exactly what this exists to exercise. Returning `'B'` here
-/// would add a second, fictional one.
+/// would add a second, fictional one. The one exception is opt-in: a test that needs the real
+/// pipeline's backpressure (a hold lifts the feed-ahead throttle, so only `BufferFull` stops the
+/// lane) says so with [`refuse_feed_lane_for_test`].
 unsafe fn sf_feed(p: *const u8, size: c_uint, pts: i64, es_data: c_int) -> c_char {
     #[cfg(test)]
     note_dispatch("sf_feed");
     if !enabled() {
         return FEED_ERROR;
+    }
+    #[cfg(test)]
+    if FEED_REFUSED_LANE.load(Relaxed) == es_data {
+        return FEED_BUFFER_FULL;
     }
     if es_data == 1 {
         FED_MAX_NS.fetch_max(pts, Relaxed);

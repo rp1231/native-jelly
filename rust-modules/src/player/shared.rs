@@ -81,6 +81,8 @@ enum ClockHold {
     Seek,
     /// ABR stopped the clock at a measured starvation boundary.
     Rebuffer,
+    /// A progressive Original stream paused at a starvation boundary (slow motion or stalled clock).
+    ProgressiveRebuffer,
     /// The viewer explicitly paused a running clock.
     User,
     /// The viewer resumed a queued stream; feeding is open, but the physical clock remains held
@@ -92,6 +94,7 @@ enum ClockHold {
 pub(crate) enum HlsPrimeKind {
     Fresh,
     Rebuffer,
+    ProgressiveRebuffer,
     Resume,
 }
 
@@ -100,6 +103,7 @@ impl ClockHold {
         match self {
             Self::Initial | Self::Seek => Some(HlsPrimeKind::Fresh),
             Self::Rebuffer => Some(HlsPrimeKind::Rebuffer),
+            Self::ProgressiveRebuffer => Some(HlsPrimeKind::ProgressiveRebuffer),
             Self::ResumePrime => Some(HlsPrimeKind::Resume),
             Self::User => None,
         }
@@ -722,6 +726,9 @@ pub(crate) struct Shared {
     /// Monotone proof that an internal hold happened, even if Pause→Play completes entirely while
     /// a network operation is blocked and both of its boolean snapshots therefore read false.
     pub hls_internal_hold_epoch: AtomicU64,
+    progressive_clock_debt: Mutex<super::clock_debt::ClockDebt>,
+    pub progressive_debt_tripped: AtomicBool,
+    pub progressive_video_queued_bytes: AtomicI64,
     /// One synchronized authority for native Pause/Play issuance, the pause-local conservation
     /// certificate and candidate/trial exclusion. FFI is called outside this mutex through a
     /// reserve/complete token protocol; `Condvar` lets the demux worker linearize after a very
@@ -1013,6 +1020,9 @@ impl Shared {
             hls_rebuffer_request_tail_ns: AtomicI64::new(-1),
             hls_rebuffering: AtomicBool::new(false),
             hls_internal_hold_epoch: AtomicU64::new(0),
+            progressive_clock_debt: Mutex::new(super::clock_debt::ClockDebt::new()),
+            progressive_debt_tripped: AtomicBool::new(false),
+            progressive_video_queued_bytes: AtomicI64::new(0),
             hls_clock: Mutex::new(HlsClockState::new()),
             hls_clock_changed: Condvar::new(),
             hls_trial_reserve_ms: AtomicI64::new(-1),
@@ -1636,6 +1646,8 @@ impl Shared {
         self.sink_displayed_seq.store(0, Ordering::Relaxed);
         self.first_audio_pts.store(i64::MIN, Ordering::Relaxed);
         self.load_completed.store(false, Ordering::Relaxed);
+        self.progressive_video_queued_bytes.store(0, Ordering::Relaxed);
+        self.reset_progressive_rebuffer();
         // issue #74 D.1: both are only ever cleared by the loadCompleted arm that consumes them
         // (pump.rs), so a session torn down after logging the deferral but before that arm runs
         // would otherwise leave them set — a later session's "native: Load returned after Nms"
@@ -1812,24 +1824,51 @@ impl Shared {
         super::native_stall::Kind::unpack(self.native_audio_fed.load(Ordering::Acquire))
     }
 
+    /// Record one native position callback for progressive slow-motion detection.
+    pub(crate) fn note_native_position(&self, pos_ns: i64, now_ms: u32) {
+        let queued = self.progressive_video_queued_bytes.load(Ordering::Relaxed);
+        let mut debt = self
+            .progressive_clock_debt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if debt.step(pos_ns, u64::from(now_ms) * 1_000_000, queued) {
+            self.progressive_debt_tripped.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn reset_progressive_rebuffer(&self) {
+        self.progressive_clock_debt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+        self.progressive_debt_tripped.store(false, Ordering::Release);
+    }
+
     /// Reserve an internal Pause and start accepting recovery segments BEFORE the FFI call. A
     /// segment committed in the call window is retained if Pause succeeds and discarded if it is
     /// refused, so the first useful recovery object can no longer disappear between two flags.
     pub(crate) fn prepare_hls_rebuffer_pause(&self) -> Option<u64> {
+        self.prepare_rebuffer_pause_for(ClockHold::Rebuffer)
+    }
+
+    pub(crate) fn prepare_progressive_rebuffer_pause(&self) -> Option<u64> {
+        self.prepare_rebuffer_pause_for(ClockHold::ProgressiveRebuffer)
+    }
+
+    fn prepare_rebuffer_pause_for(&self, hold: ClockHold) -> Option<u64> {
         let mut clock = self.hls_clock.lock().unwrap_or_else(|e| e.into_inner());
         // Trial and Pause spend the same reserve. Whichever reserves this mutex first owns it; the
         // loser retries after the transaction settles instead of creating two physical clocks.
         if clock.phase != HlsClockPhase::Running
-            || self.hls_trial_reserve_ms.load(Ordering::Acquire) >= 0
+            || (hold == ClockHold::Rebuffer && self.hls_trial_reserve_ms.load(Ordering::Acquire) >= 0)
         {
             return None;
         }
         let token = clock.token();
-        clock.recovery.begin();
-        clock.phase = HlsClockPhase::PauseIssuing {
-            token,
-            hold: ClockHold::Rebuffer,
-        };
+        if hold == ClockHold::Rebuffer {
+            clock.recovery.begin();
+        }
+        clock.phase = HlsClockPhase::PauseIssuing { token, hold };
         Some(token)
     }
 
@@ -1838,24 +1877,39 @@ impl Shared {
         token: u64,
         accepted: bool,
     ) -> HlsPauseCompletion {
+        self.complete_rebuffer_pause_for(ClockHold::Rebuffer, token, accepted)
+    }
+
+    pub(crate) fn complete_progressive_rebuffer_pause(
+        &self,
+        token: u64,
+        accepted: bool,
+    ) -> HlsPauseCompletion {
+        self.complete_rebuffer_pause_for(ClockHold::ProgressiveRebuffer, token, accepted)
+    }
+
+    fn complete_rebuffer_pause_for(
+        &self,
+        hold: ClockHold,
+        token: u64,
+        accepted: bool,
+    ) -> HlsPauseCompletion {
         let mut clock = self.hls_clock.lock().unwrap_or_else(|e| e.into_inner());
-        if clock.phase
-            != (HlsClockPhase::PauseIssuing {
-                token,
-                hold: ClockHold::Rebuffer,
-            })
-        {
+        if clock.phase != (HlsClockPhase::PauseIssuing { token, hold }) {
             return HlsPauseCompletion::Stale;
         }
         if accepted {
-            clock.phase = HlsClockPhase::Held {
-                hold: ClockHold::Rebuffer,
-            };
+            clock.phase = HlsClockPhase::Held { hold };
             self.hls_rebuffering.store(true, Ordering::Release);
             self.hls_internal_hold_epoch.fetch_add(1, Ordering::AcqRel);
+            if hold == ClockHold::ProgressiveRebuffer {
+                self.reset_progressive_rebuffer();
+            }
         } else {
             clock.phase = HlsClockPhase::Running;
-            clock.recovery = HlsRecoveryEpoch::idle();
+            if hold == ClockHold::Rebuffer {
+                clock.recovery = HlsRecoveryEpoch::idle();
+            }
         }
         self.hls_clock_changed.notify_all();
         if accepted {
@@ -1935,19 +1989,31 @@ impl Shared {
                 };
                 Some(HlsSeekPause::Issue(token))
             }
+            // A progressive hold is taken at once, like the holds the viewer's own actions made: a
+            // seek that waited for it would wait as long as the link stays dead (`None`, requeued
+            // every tick, with feeding shut behind the pending seek). It owns no recovery epoch, so
+            // nothing is lost; its Buffering readout goes with it and the seek's prime owns Play.
             HlsClockPhase::Held {
                 hold:
-                    ClockHold::User | ClockHold::Initial | ClockHold::Seek | ClockHold::ResumePrime,
+                    hold @ (ClockHold::User
+                    | ClockHold::Initial
+                    | ClockHold::Seek
+                    | ClockHold::ResumePrime
+                    | ClockHold::ProgressiveRebuffer),
             } => {
                 if clock.user_held && paused_preroll {
                     clock.user_held = false;
                     clock.resume_acb_pending = true;
+                }
+                if hold == ClockHold::ProgressiveRebuffer {
+                    self.hls_rebuffering.store(false, Ordering::Release);
                 }
                 clock.phase = HlsClockPhase::Held {
                     hold: ClockHold::Seek,
                 };
                 Some(HlsSeekPause::AlreadyHeld)
             }
+            // An HLS hold owns a recovery epoch: the seek waits for it.
             HlsClockPhase::Held {
                 hold: ClockHold::Rebuffer,
             }
@@ -2085,7 +2151,7 @@ impl Shared {
             if hold == ClockHold::User {
                 clock.advance_user_sequence();
             }
-            if hold == ClockHold::Rebuffer {
+            if matches!(hold, ClockHold::Rebuffer | ClockHold::ProgressiveRebuffer) {
                 self.hls_rebuffering.store(false, Ordering::Release);
             }
         } else {
@@ -3257,6 +3323,43 @@ mod tests {
             HlsPlayCompletion::Accepted { resume_acb: true },
             "the eventual internal Play must also finish the viewer's deferred ACB Resume",
         );
+    }
+
+    #[test]
+    fn progressive_rebuffer_hold_transitions_and_debt_tripping() {
+        let s = Shared::new();
+        let pause = s
+            .prepare_progressive_rebuffer_pause()
+            .expect("reserve progressive Pause");
+        assert_eq!(
+            s.complete_progressive_rebuffer_pause(pause, true),
+            HlsPauseCompletion::Accepted
+        );
+        assert!(s.hls_rebuffering.load(Ordering::Acquire));
+        assert_eq!(s.hls_prime_kind(), Some(HlsPrimeKind::ProgressiveRebuffer));
+
+        let generation = s.hls_candidate_generation.load(Ordering::Acquire);
+        let recovery = s.hls_recovery();
+        let (play, _) = s
+            .reserve_hls_prime_play(HlsPrimeKind::ProgressiveRebuffer, generation, recovery)
+            .expect("reserve Play for progressive rebuffer");
+        assert_eq!(
+            s.complete_hls_prime_play(play, true),
+            HlsPlayCompletion::Accepted { resume_acb: false }
+        );
+        assert!(!s.hls_rebuffering.load(Ordering::Acquire));
+        assert_eq!(s.hls_prime_kind(), None);
+
+        // Slow-motion position callbacks trip progressive_debt_tripped when queue <= 1 MiB.
+        s.progressive_video_queued_bytes.store(0, Ordering::Relaxed);
+        s.note_native_position(0, 1_000);
+        s.note_native_position(100_000_000, 1_200);
+        assert!(!s.progressive_debt_tripped.load(Ordering::Acquire));
+        s.note_native_position(200_000_000, 1_400);
+        assert!(s.progressive_debt_tripped.load(Ordering::Acquire));
+
+        s.reset_progressive_rebuffer();
+        assert!(!s.progressive_debt_tripped.load(Ordering::Acquire));
     }
 
     #[test]
