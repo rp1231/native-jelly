@@ -14,6 +14,37 @@ use crate::player::engine::{load_video_refused, LoadVideo};
 
 const CODECS: [&str; 4] = ["h264", "hevc", "vp9", "av1"];
 
+#[test]
+fn remote_matroska_uses_its_probed_audio_codec_and_keeps_the_track() {
+    let caps = nj_platform::devcaps::Caps {
+        audio: "aac,ac3,eac3".into(),
+        ..nj_platform::devcaps::Caps::assumed()
+    };
+    let mut plan = Plan {
+        acodec: "truehd".into(),
+        src_acodec: "truehd".into(),
+        audio: Some(CarriedAudio {
+            codec: "truehd".into(),
+            channels: 8,
+            immersive: true,
+            ..CarriedAudio::named(2, 1)
+        }),
+        immersive: true,
+        feed_audio_ordinal: Some(1),
+        ..Plan::default()
+    };
+    apply_probed_direct_audio(&mut plan, crate::ff::ProbedAudio {
+        codec: "eac3".into(), channels: 6, ordinal: 1,
+    }, &caps, true);
+    assert_eq!(plan.acodec, "eac3");
+    assert_eq!(plan.src_acodec, "eac3");
+    assert_eq!(plan.feed_audio_ordinal, Some(1));
+    assert!(!plan.immersive);
+    let track = plan.audio.unwrap();
+    assert_eq!((track.sid, track.ordinal, track.codec.as_str(), track.channels), (2, 1, "eac3", 6));
+    assert!(!track.immersive);
+}
+
 fn caps(hevc: bool, vp9: bool, av1: bool) -> nj_platform::devcaps::Caps {
     nj_platform::devcaps::Caps { hevc, vp9, av1, ..nj_platform::devcaps::Caps::assumed() }
 }

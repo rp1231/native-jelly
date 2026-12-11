@@ -11,6 +11,76 @@ use super::*;
 use super::test_support::*;
 use super::test_support::apply_plan;
 
+#[test]
+fn switching_back_to_the_verified_track_restores_its_codec_and_ordinal() {
+    let mut ps = PlaybackSession::IDLE;
+    let _guard = fresh_registry(&mut ps);
+    let caps = std::sync::Arc::new(nj_platform::devcaps::Caps {
+        audio: "aac,ac3,eac3".into(),
+        ..nj_platform::devcaps::Caps::assumed()
+    });
+    let advertised = CarriedAudio {
+        codec: "truehd".into(),
+        channels: 8,
+        immersive: true,
+        ..CarriedAudio::named(42, 1)
+    };
+    let other = CarriedAudio {
+        codec: "aac".into(),
+        channels: 2,
+        ..CarriedAudio::named(41, 0)
+    };
+    let mut plan = Plan {
+        url: "https://example.invalid/stream.mkv".into(),
+        vcodec: "hevc".into(),
+        acodec: advertised.codec.clone(),
+        audio: Some(advertised.clone()),
+        feed_audio_ordinal: Some(advertised.ordinal),
+        caps: Some(caps.clone()),
+        ..Plan::default()
+    };
+    crate::route::plan::apply_probed_direct_audio(
+        &mut plan,
+        crate::ff::ProbedAudio { codec: "eac3".into(), channels: 6, ordinal: 1 },
+        &caps,
+        true,
+    );
+    apply_plan(&mut ps, plan, "episode");
+    assert_eq!(stream_acodec(&ps), "eac3");
+    commit_audio_selection(&mut ps, other);
+    assert_eq!(stream_acodec(&ps), "aac");
+    commit_audio_selection(&mut ps, advertised.clone());
+    assert_eq!(stream_acodec(&ps), "eac3");
+    assert_eq!(stream_achannels(&ps), 6);
+    assert_eq!(cur_audio_sid(&ps), 42);
+    assert!(!stream_immersive(&ps));
+    assert_eq!(crate::player::SHARED.desired_audio_idx.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // Each identity is required independently when the menu supplies different metadata.
+    let same_pair = CarriedAudio { codec: "aac".into(), channels: 2, ..advertised };
+    commit_audio_selection(&mut ps, CarriedAudio { sid: 43, ..same_pair.clone() });
+    assert_eq!(stream_acodec(&ps), "aac");
+    commit_audio_selection(&mut ps, CarriedAudio { ordinal: 0, ..same_pair.clone() });
+    assert_eq!(stream_acodec(&ps), "aac");
+    set_url(&mut ps, "https://example.invalid/another-version.mkv");
+    commit_audio_selection(&mut ps, same_pair.clone());
+    assert_eq!(stream_acodec(&ps), "aac");
+
+    // A new playback of the same URL gets its own declaration.
+    apply_plan(&mut ps, Plan {
+        url: "https://example.invalid/stream.mkv".into(),
+        vcodec: "hevc".into(),
+        acodec: "aac".into(),
+        caps: Some(caps),
+        ..Plan::default()
+    }, "episode");
+    commit_audio_selection(&mut ps, same_pair);
+    assert_eq!(stream_acodec(&ps), "aac");
+    reset_session(&mut ps);
+    reset_player_control_for_test(&ps);
+    crate::player::reset_audio_track();
+}
+
 /// `has_atmos` (and therefore `CarriedAudio::immersive`) reads `Stream.profile` alone — Dolby's
 /// own spec says the channel layout cannot tell Atmos apart from plain surround, and PMS composes
 /// `"dolby digital plus + dolby atmos"` for a JOC track regardless of its ordinary 5.1 layout.

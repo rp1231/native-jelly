@@ -151,6 +151,8 @@ pub struct Negotiated {
     pub url: String,
     pub video: Lane,
     pub audio: Lane,
+    /// Matroska supplied by a remote HTTP source may have only estimated track metadata.
+    pub(crate) remote_matroska: bool,
     /// The audio stream this playback carries (requested, else the source's default).
     pub audio_index: Option<i64>,
     pub subtitle_index: Option<i64>,
@@ -996,6 +998,8 @@ impl Jf<'_> {
             url: self.stream_url(path).to_url(),
             video,
             audio,
+            remote_matroska: src.protocol.eq_ignore_ascii_case("Http")
+                && src.container.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("mkv")),
             audio_index,
             subtitle_index: ask.subtitle_index,
             subtitle,

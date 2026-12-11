@@ -186,6 +186,33 @@ impl CarriedAudio {
             immersive: false,
         }
     }
+
+    fn apply_verified_codec(&mut self, codec: &str, channels: i64) {
+        self.codec = codec.to_owned();
+        self.channels = channels;
+        // The Matroska track header cannot confirm Atmos signalling inside audio packets.
+        self.immersive = false;
+    }
+}
+
+/// The probed declaration for an identified track of this playback's direct media source.
+pub(super) struct VerifiedDirectAudio {
+    source_url: String,
+    track: CarriedAudio,
+}
+
+impl VerifiedDirectAudio {
+    pub(super) fn resolve_pick(&self, source_url: &str, picked: &CarriedAudio) -> Option<CarriedAudio> {
+        if self.source_url != source_url
+            || self.track.sid != picked.sid
+            || self.track.ordinal != picked.ordinal
+        {
+            return None;
+        }
+        let mut picked = picked.clone();
+        picked.apply_verified_codec(&self.track.codec, self.track.channels);
+        Some(picked)
+    }
 }
 
 /// The track a route carries, as [`CarriedAudio`] — the fetched stream whose id the route names on
@@ -1003,6 +1030,7 @@ pub(crate) struct Plan {
     /// names; [`CarriedAudio::named`] (id only, every fact unknown) when the route names an id
     /// whose stream was never read; `None` when it names no track (server default).
     pub audio: Option<CarriedAudio>,
+    pub(super) verified_direct_audio: Option<VerifiedDirectAudio>,
     /// What the server did with the requested audio enhancement (`contract.audio`), installed as
     /// `Session::cur_enhancement`: `Off` unless an enhanced decision was asked for.
     pub(super) enhancement: super::decision::EnhancementOutcome,
@@ -1422,6 +1450,17 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
         let vcodec = if n.video.source.is_empty() { vcodec } else { n.video.source.as_str() };
         let acodec = if n.audio.source.is_empty() { acodec } else { n.audio.source.as_str() };
         fill_direct_plan(&mut plan, n.url, vcodec, acodec, audio_sel.as_ref(), dovi, dv_decision, sub_pick);
+        if n.remote_matroska && !live && !n.live && !env.preview {
+            if let Some(audio) = crate::ff::probe_matroska_audio(&plan.url, &plan.acodec, plan.feed_audio_ordinal) {
+                // PlaybackInfo may fall back to a different version from the item whose tracks
+                // the menu holds. The audio found there still describes the Load, but it cannot
+                // verify a track ID from the old listing.
+                let track_source_matches = plan.playing.as_ref()
+                    .and_then(|item| crate::jf::convert::media_source_id(&item.part))
+                    .is_some_and(|id| id == crate::jf::ids::normalize(&n.media_source_id));
+                apply_probed_direct_audio(&mut plan, audio, caps, track_source_matches);
+            }
+        }
         return plan;
     }
     // A conversion: describe what the server will SEND, and keep the shape a seek or a track
@@ -1560,6 +1599,41 @@ fn fill_direct_plan(
         plan.sub_render_ordinal = Some(ord);
     }
     plan.url = url;
+}
+
+/// Keep the selected track, but declare its measured codec when the server's label disagrees.
+/// A fresh demux open must select the same ordinal even if another track matches the new codec.
+pub(super) fn apply_probed_direct_audio(
+    plan: &mut Plan,
+    audio: crate::ff::ProbedAudio,
+    caps: &nj_platform::devcaps::Caps,
+    track_source_matches: bool,
+) {
+    if nj_platform::devcaps::audio_codec_id(&plan.acodec) == audio.codec
+        || !caps.audio_supports(&audio.codec, audio.channels)
+    {
+        return;
+    }
+    crate::player::log(&format!(
+        "route: Matroska audio #{} is {} ({} channels); declaring it instead of {}",
+        audio.ordinal, audio.codec, audio.channels, plan.acodec,
+    ));
+    plan.src_acodec.clone_from(&audio.codec);
+    plan.acodec = audio.codec;
+    plan.feed_audio_ordinal = Some(audio.ordinal);
+    // A codec probe cannot confirm Atmos signalled inside the audio packets.
+    plan.immersive = false;
+    if let Some(track) = &mut plan.audio {
+        let identified = track_source_matches && track.sid > 0 && track.ordinal == audio.ordinal;
+        track.apply_verified_codec(&plan.acodec, audio.channels);
+        track.ordinal = audio.ordinal;
+        if identified {
+            plan.verified_direct_audio = Some(VerifiedDirectAudio {
+                source_url: plan.url.clone(),
+                track: track.clone(),
+            });
+        }
+    }
 }
 
 

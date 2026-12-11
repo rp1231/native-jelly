@@ -219,6 +219,24 @@ unsafe fn convert_file(path: &std::path::Path) -> Result<(String, Vec<(i64, Vec<
     result
 }
 
+#[test]
+#[ignore = "requires the bundled host FFmpeg; run make check-ffmpeg"]
+fn a_matroska_prefix_reveals_eac3_when_the_server_advertises_truehd() {
+    let _guard = nj_base::testlock::serial();
+    super::image_subtitle_tests::bind_host_ffmpeg();
+    let dir = std::env::temp_dir().join(format!("nj-matroska-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let actual = fixture(&dir, "eac3.mkv", "eac3", "5.1(side)", 48_000, 1)
+        .map(|path| std::fs::read(path).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+    let Some(actual) = actual else { return };
+    let prefix = &actual[..4096];
+    let detected = matroska_audio_from_prefix(prefix, "truehd", None)
+        .expect("the Matroska header names the audio even without an E-AC-3 software decoder");
+    assert_eq!((detected.codec.as_str(), detected.channels, detected.ordinal), ("eac3", 6, 0));
+    assert!(matroska_audio_from_prefix(prefix, "truehd", Some(1)).is_none());
+}
+
 /// What `ffprobe` reads in the AC-3 we produced: (codec, channels, rate, decoded seconds).
 fn probe_ac3(dir: &std::path::Path, frames: &[(i64, Vec<u8>)]) -> (String, u32, u32, f64) {
     let path = dir.join("out.ac3");

@@ -266,6 +266,8 @@ pub(crate) struct PlaybackSession {
     /// old accessor kept as a projection: `.map_or(0, |a| a.sid)`, so every existing caller that
     /// only ever wanted the wire id keeps compiling unchanged.
     cur_audio: Option<CarriedAudio>,
+    /// Evidence belongs to the live session, including its direct-track reloads.
+    verified_direct_audio: Option<VerifiedDirectAudio>,
     /// current subtitle selection (0 = none) — the picked stream id, regardless of how it renders:
     /// client-rendered on direct play (`player::request_subtitle`), and on a conversion however the
     /// negotiation delivered it ([`Self::cur_sub_delivery`]: drawn by the client, or burned).
@@ -461,6 +463,7 @@ impl PlaybackSession {
         cur_rk: String::new(),
         cur_sid: ServerId::UNSET,
         cur_audio: None,
+        verified_direct_audio: None,
         cur_sub_sid: 0,
         cur_sub_sidecar: false,
         cur_sub_delivery: None,
@@ -540,6 +543,7 @@ impl PlaybackSession {
             cur_rk,
             cur_sid,
             cur_audio,
+            verified_direct_audio: _,
             cur_sub_sid,
             cur_sub_sidecar,
             cur_sub_delivery,
@@ -600,6 +604,7 @@ impl PlaybackSession {
             cur_rk: cur_rk.clone(),
             cur_sid: *cur_sid,
             cur_audio: cur_audio.clone(),
+            verified_direct_audio: None,
             cur_sub_sid: *cur_sub_sid,
             cur_sub_sidecar: *cur_sub_sidecar,
             cur_sub_delivery: cur_sub_delivery.clone(),
@@ -7230,6 +7235,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             // The carried track, as `build_stream` froze it from the fetched stream. `None` = the
             // plan names the server default, or its track list was never fetched.
             cur_audio: plan.audio,
+            verified_direct_audio: plan.verified_direct_audio,
             // the part/show-selected subtitle (0 = none), so the menu checkmark, the timeline report
             // and any later transcode of this item all agree with what the renderer is told below
             cur_sub_sid: plan.sub_sid,
@@ -8897,7 +8903,12 @@ pub(crate) fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSessio
 /// CONTAINER audio ordinal (the menu converts its row via metadata::audio_ordinal); `audio` itself
 /// is the frozen `CarriedAudio` snapshot (issue #266) the menu built via `CarriedAudio::from_stream`.
 pub(crate) fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAudio) {
-    if forced_direct_play(ps) && !audio_track_direct_plays(ps, &audio.codec, audio.channels) {
+    let family = live_family(ps);
+    let verified_pick = ps.verified_direct_audio.as_ref()
+        .filter(|_| family == RouteFamily::Direct)
+        .and_then(|verified| verified.resolve_pick(&ps.url, &audio));
+    let picked = verified_pick.as_ref().unwrap_or(&audio);
+    if forced_direct_play(ps) && !audio_track_direct_plays(ps, &picked.codec, picked.channels) {
         ps.play_verdict = Some(PlayVerdict::Forced(ForcedFailure::AudioNeedsConversion));
         return;
     }
@@ -8913,11 +8924,12 @@ pub(crate) fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAud
         crate::player::log("audio: deferred until pending Original handoff commits or rolls back");
         return;
     }
+    let reused_verification = verified_pick.is_some();
+    let audio = verified_pick.unwrap_or(audio);
     // Audio always changes the decoder/server route contract, even when the eventual route stays
     // direct. Fence the old worker before publishing the selected stream or invalidating its
     // Original candidate; the queued reload below crosses its own action boundary afterwards.
     let _edit = begin_user_contract_boundary();
-    let family = live_family(ps);
     let direct_plays = audio_track_direct_plays(ps, &audio.codec, audio.channels);
     match family {
         // The recovery declaration captures one exact source/audio pairing. Once the user changes
@@ -8944,6 +8956,9 @@ pub(crate) fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAud
     let stream_id = audio.sid;
     let native = family == RouteFamily::Direct && direct_plays;
     let (ordinal, codec) = (audio.ordinal, audio.codec.clone());
+    if native && reused_verification {
+        ps.stream_immersive = audio.immersive;
+    }
     { let s = &mut *ps; s.cur_audio = Some(audio) };
     // The new track may change what the enhancement offer says (capability, candidate). If the
     // route must change for that, the reconcile's Retranscode REPLACES this pick's own reload and

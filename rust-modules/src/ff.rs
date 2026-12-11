@@ -809,6 +809,108 @@ unsafe fn nth_audio_stream(fmt: *mut AVFormatContext, n: i32) -> Option<c_int> {
     None
 }
 
+unsafe fn default_audio_stream(fmt: *mut AVFormatContext, codec: &str) -> c_int {
+    audio_stream_matching(fmt, codec).unwrap_or_else(|| best_audio_stream(fmt))
+}
+
+unsafe fn best_audio_stream(fmt: *mut AVFormatContext) -> c_int {
+    av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, std::ptr::null_mut(), 0)
+}
+
+pub(crate) struct ProbedAudio {
+    pub(crate) codec: String,
+    pub(crate) channels: i64,
+    pub(crate) ordinal: i32,
+}
+
+/// Inspect the Matroska track table on the resolve worker. A partial response can describe the
+/// tracks without containing media packets. The real playback open retains its seekable AVIO.
+pub(crate) fn probe_matroska_audio(url: &str, expected: &str, ordinal: Option<i32>) -> Option<ProbedAudio> {
+    if !ABI_OK.load(Ordering::Relaxed) {
+        return None;
+    }
+    let prefix = crate::curlio::media_prefix(url, 256 * 1024, std::time::Duration::from_secs(4))?;
+    matroska_audio_from_prefix(&prefix, expected, ordinal)
+}
+
+fn matroska_audio_from_prefix(mut prefix: &[u8], expected: &str, ordinal: Option<i32>) -> Option<ProbedAudio> {
+    // Constrain the probe to the EBML header. A remote server can return an error document or a
+    // different file type; in either case leave the regular demux open to diagnose it.
+    if !prefix.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return None;
+    }
+    ensure_registered();
+    unsafe {
+        const BUFFER: c_int = 4096;
+        let buf = av_malloc(BUFFER as usize) as *mut u8;
+        if buf.is_null() {
+            return None;
+        }
+        let avio = avio_alloc_context(
+            buf, BUFFER, 0, std::ptr::from_mut(&mut prefix).cast(), Some(read_matroska_prefix),
+            None, None,
+        );
+        if avio.is_null() {
+            free_ptr(buf.cast());
+            return None;
+        }
+        let mut fmt = avformat_alloc_context();
+        let result = if fmt.is_null() {
+            None
+        } else {
+            (*fmt).pb = avio;
+            let opened = avformat_open_input(
+                &mut fmt, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(),
+            );
+            if opened < 0 || fmt.is_null() {
+                None
+            } else {
+                let track = match ordinal {
+                    Some(n) => nth_audio_stream(fmt, n).unwrap_or(-1),
+                    None => default_audio_stream(fmt, expected),
+                };
+                probed_audio_track(fmt, track)
+            }
+        };
+        if !fmt.is_null() {
+            avformat_close_input(&mut fmt);
+        }
+        free_avio(avio);
+        result
+    }
+}
+
+extern "C" fn read_matroska_prefix(opaque: *mut c_void, buf: *mut u8, size: c_int) -> c_int {
+    if size <= 0 {
+        return AVERROR_EOF;
+    }
+    let prefix = unsafe { &mut *opaque.cast::<&[u8]>() };
+    let n = prefix.len().min(size as usize);
+    if n == 0 {
+        return AVERROR_EOF;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(prefix.as_ptr(), buf, n) };
+    *prefix = &prefix[n..];
+    n as c_int
+}
+
+unsafe fn probed_audio_track(fmt: *mut AVFormatContext, track: c_int) -> Option<ProbedAudio> {
+    if track < 0 {
+        return None;
+    }
+    let streams = (*fmt).streams;
+    let ordinal = (0..track).filter(|&i| {
+        (*stream_codecpar(*streams.add(i as usize))).codec_type == AVMEDIA_TYPE_AUDIO
+    }).count() as i32;
+    let cp = &*stream_codecpar(*streams.add(track as usize));
+    let codec = std::ffi::CStr::from_ptr(avcodec_get_name(cp.codec_id)).to_str().ok()?;
+    Some(ProbedAudio {
+        codec: nj_platform::devcaps::audio_codec_id(codec).into_owned(),
+        channels: i64::from(cp.ch_layout.nb_channels),
+        ordinal,
+    })
+}
+
 // ================================ venc =====================================
 // Dev capture stream MPEG1/TS encoder (used by capture.rs when a client's hello
 // asks for kind=mpegts): RGBA 960x540 -> sws_scale -> yuv420p AVFrame ->
@@ -9511,29 +9613,11 @@ pub(crate) fn demux(
                 // audio_idx, set by the track menu), else the pipeline's best/default audio.
                 let want_aidx = SHARED.desired_audio_idx.load(Ordering::Relaxed);
                 let ai = if want_aidx >= 0 {
-                    nth_audio_stream(fmt, want_aidx).unwrap_or_else(|| {
-                        av_find_best_stream(
-                            fmt,
-                            AVMEDIA_TYPE_AUDIO,
-                            -1,
-                            -1,
-                            std::ptr::null_mut(),
-                            0,
-                        )
-                    })
+                    nth_audio_stream(fmt, want_aidx).unwrap_or_else(|| best_audio_stream(fmt))
                 } else {
                     // default: feed the track matching the Load payload's codec (Media[0].audioCodec),
                     // NOT av_find_best_stream — a codec mismatch stalls the audio ES and wedges video.
-                    audio_stream_matching(fmt, &acodec).unwrap_or_else(|| {
-                        av_find_best_stream(
-                            fmt,
-                            AVMEDIA_TYPE_AUDIO,
-                            -1,
-                            -1,
-                            std::ptr::null_mut(),
-                            0,
-                        )
-                    })
+                    default_audio_stream(fmt, &acodec)
                 };
                 if vi < 0 {
                     // "No video stream" alone reads as a demuxer fault. When audio IS present the

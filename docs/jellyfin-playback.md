@@ -87,6 +87,12 @@ Fields sent (all in `PlaybackInfoDto`): `UserId`, `MaxStreamingBitrate`, `MaxAud
   header is asked again with direct play withdrawn, so it plays through ffmpeg rather than a
   proxy that would drop the header. Web makes the same split: it opens `Path` directly only when
   `RequiredHttpHeaders` is empty. Header names, never values, go to the playback log.
+* For a remote HTTP Matroska direct play, the resolve worker reads a bounded prefix before native
+  Load. If the selected track's codec differs from PlaybackInfo and the device supports the
+  measured codec and channel count, the player declares that codec and keeps the track's ordinal.
+  If the probe cannot establish a usable correction, the PlaybackInfo declaration still applies.
+  A later audio pick can reuse the correction during the same direct playback when its server
+  track ID, container audio ordinal and media URL all match. A new playback resolves its own audio.
 
 ## DeviceProfile
 

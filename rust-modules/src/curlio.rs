@@ -1737,6 +1737,36 @@ pub(crate) fn sample_whole_throughput_result(
     sample_throughput_with_reservation(url, target_bytes, Span::Whole { first_byte_budget: setup_budget }, setup_deadline, body_budget, Some(settle), reservation)
 }
 
+/// Read a finite media prefix for container inspection, independently of the playing stream.
+pub(crate) fn media_prefix(url: &str, limit: usize, budget: std::time::Duration) -> Option<Vec<u8>> {
+    if !available() {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + budget;
+    let ranged = CurlSource::open_bounded_with_reservation_until(
+        url, limit, OpenReservation::private()?, Some(deadline),
+    );
+    let mut source = match ranged {
+        // A prefix does not require seek support. Retry from zero under the same byte and time
+        // bounds when the host ignored the finite range.
+        Err(OpenErr::RangeIgnored) => CurlSource::open_with_reservation_until(
+            url, 0, OpenReservation::private()?, Some(deadline),
+        ),
+        result => result,
+    }.ok()?;
+    let mut prefix = Vec::new();
+    let mut chunk = [0; 16 * 1024];
+    while prefix.len() < limit {
+        let want = chunk.len().min(limit - prefix.len());
+        let n = source.read_until(&mut chunk[..want], Some(deadline), &mut NoCheckpoint);
+        if n <= 0 {
+            break;
+        }
+        prefix.extend_from_slice(&chunk[..n as usize]);
+    }
+    (!prefix.is_empty()).then_some(prefix)
+}
+
 /// Whether a throughput sample asks for its bytes as a finite Range or as the whole body.
 #[derive(Clone, Copy)]
 enum Span {
