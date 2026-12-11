@@ -30,7 +30,9 @@ use super::*;
 /// that gate to click at all).
 pub(crate) struct Pointer {
     pub(crate) dpad_mode: bool,  // D-pad input owns focus; pointer motion below the gate is ignored
-    pub(crate) cur_hidden: bool, // the LG cursor is hidden right now
+    pub(crate) cur_hidden: bool, // the cursor is hidden right now
+    back_hidden: bool,
+    pub(crate) ok_from_click: bool,
     pub(crate) mot_accum: f32,   // motion accumulated since D-pad mode was entered, in logical px
     pub(crate) prev_mx: f32,     // last motion's position, for that accumulation (-1 = none yet)
     pub(crate) prev_my: f32,
@@ -54,6 +56,8 @@ impl Pointer {
     pub(crate) const IDLE: Pointer = Pointer {
         dpad_mode: false,
         cur_hidden: false,
+        back_hidden: false,
+        ok_from_click: false,
         mot_accum: 0.0,
         prev_mx: -1.0,
         prev_my: -1.0,
@@ -62,7 +66,33 @@ impl Pointer {
         last_wheel: 0,
         edge: EdgeScroll::IDLE,
     };
+
+    pub(crate) fn note_cursor_motion(&mut self) {
+        if self.cur_hidden && !self.back_hidden {
+            unsafe { super::boot::show_cursor_after_motion(); }
+            self.cur_hidden = false;
+        }
+    }
+
+    pub(crate) fn set_back_hidden(&mut self, hidden: bool) {
+        if hidden == self.back_hidden { return; }
+        self.back_hidden = hidden;
+        if hidden {
+            unsafe { hide_cursor(); }
+            self.cur_hidden = true;
+            self.edge.stop();
+        } else {
+            self.note_cursor_motion();
+        }
+    }
+
+    pub(crate) fn click_is_ok(&self, on_control: bool, transparent: bool) -> bool {
+        transparent && (self.back_hidden
+            || (self.dpad_mode && (self.mot_accum < DPAD_MOTION_GATE || !on_control)))
+    }
 }
+
+pub(crate) const DPAD_MOTION_GATE: f32 = 120.0;
 
 /// How far from the top or bottom of the screen the pointer scrolls the page ([`EdgeScroll`]).
 /// 80 px: at 120 the glide started too readily while the pointer was only on its way to the top
@@ -905,6 +935,8 @@ pub(crate) unsafe fn begin_fresh_press(
         if !ptr.dpad_mode || !ptr.cur_hidden {
             hide_cursor();
         }
+        // A direction takes over the hide from Back without flashing the pointer.
+        ptr.back_hidden = false;
         ptr.dpad_mode = true;
         ptr.cur_hidden = true;
         ptr.mot_accum = 0.0;

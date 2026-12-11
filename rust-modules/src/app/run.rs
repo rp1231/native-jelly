@@ -932,6 +932,10 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // only the fresh presses would leave a dipped control committing a second later
         // at `press::MAX_HOLD_MS` instead of on the button coming up.
         let tree_owns_key = super::bridge::owns_input(&app.pages);
+        if key == Key::PointerHidden {
+            app.ptr.edge.stop();
+            return;
+        }
         // `clock::now()`, not `fr.now`: INGEST runs before the frame stamps its own time
         // (see `run`'s phase order), so `fr.now` is still 0 here — the same reason the
         // ladder below reaches for the clock to fill `app.last_input`. `dt_us` is 0
@@ -986,20 +990,29 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         }
         // From here down this IS a fresh press, whatever the driver stamped on it.
         app.last_input = clock::now();
-        begin_fresh_press(&mut app.player.session, 
+        let ordered_player_key = tree_owns_key && !app.pages.surface_up()
+            && matches!(app.route(), AppArg::Player) && !nj_platform::labcfg::is_trigger_key(sym, wcode);
+        let hud = if ordered_player_key {
+            None
+        } else {
+            super::bridge::player_mut(&mut app.pages).map(|player| &mut player.hud)
+        };
+        begin_fresh_press(&mut app.player.session,
             key,
             sym,
             wcode,
             app.last_input,
             &mut app.down_sym,
-            super::bridge::player_mut(&mut app.pages).map(|player| &mut player.hud),
+            hud,
             &mut app.ptr,
             &mut app.ok_armed,
             &mut app.input.press,
         );
         // `note_fresh_press` may have extended the auto-hide deadline; publish it once, here.
-        if let Some(player) = super::bridge::player_mut(&mut app.pages) {
-            player.publish();
+        if !ordered_player_key {
+            if let Some(player) = super::bridge::player_mut(&mut app.pages) {
+                player.publish();
+            }
         }
 
         // LAB BUILDS ONLY, and above every arm below including the modals: the
@@ -1046,6 +1059,8 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // it. Nothing is stranded by going to the television's Home — the question is
         // neither answered nor dismissed, and selecting the tile again comes back to it.
         if tree_owns_key {
+            // Ingress has already identified this as a fresh edge.
+            let state = if ordered_player_key { state & !0x100 } else { state };
             app.inputs.push(super::bridge::key_input(sym, wcode, state, tree_tick, nj_machine::machine::Source::Sdl));
             return;
         }
@@ -1186,7 +1201,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
     } else if et == SDL_MOUSEMOTION {
         app.last_input = clock::now();
         app.ptr.last_motion = app.last_input;
-        app.ptr.cur_hidden = false;
+        app.ptr.note_cursor_motion();
         let (mx, my) = ptr_xy(&app.ev);
         if app.boot_initial.is_none() {
             app.rec.input(super::recorder::enc_pointer("pointer", mx as i32, my as i32));
@@ -1222,7 +1237,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             return;
         }
         if app.ptr.dpad_mode {
-            if app.ptr.mot_accum < 120.0 {
+            if app.ptr.mot_accum < DPAD_MOTION_GATE {
                 return;
             }
             app.ptr.dpad_mode = false;
@@ -1255,6 +1270,13 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // by `owns_input()` above.
     } else if et == SDL_MOUSEBUTTONDOWN {
         app.last_input = clock::now();
+        let (x, y) = ptr_xy(&app.ev);
+        let on_control = app.pages.input.hit.top_at(x, y).is_some();
+        if app.ptr.click_is_ok(on_control, cursor_is_transparent()) {
+            app.ptr.ok_from_click = true;
+            remote_synth_key_edge(SDLK_RETURN, 0, true);
+            return;
+        }
         {
             let (cx, cy) = ptr_xy(&app.ev);
             if app.boot_initial.is_none() {
@@ -1332,6 +1354,10 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // `owns_input()`'s click arm above and never reaches this chain.
     } else if et == SDL_MOUSEBUTTONUP {
         app.last_input = clock::now();
+        if std::mem::take(&mut app.ptr.ok_from_click) {
+            remote_synth_key_edge(SDLK_RETURN, 0, false);
+            return;
+        }
         {
             let (cx, cy) = ptr_xy(&app.ev);
             if app.boot_initial.is_none() {
@@ -3019,7 +3045,7 @@ unsafe fn controlled_key_input(app: &mut App, event: nj_machine::machine::InputE
     if matches!(event.kind, InputKind::Pointer{..}|InputKind::Click{..}|InputKind::Drag{..}) {
         app.last_input=event.at.ms;
         app.ptr.last_motion=event.at.ms;
-        app.ptr.cur_hidden=false;
+        app.ptr.note_cursor_motion();
         if matches!(event.kind,InputKind::Click{..}) { app.ptr.button_down=true; }
         nj_machine::idle::invalidate();
         app.inputs.push(event);

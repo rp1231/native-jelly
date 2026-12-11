@@ -476,8 +476,12 @@ pub fn page_dir(sym: c_uint, wcode: c_uint) -> Option<c_int> {
 /// Narrowing that means making this route-aware, i.e. a second copy of the ladder's own order — the
 /// exact duplication [`page_dir`] was written to end. A number key is also, unlike a
 /// colour button, a key this app really does bind, so calling it bound is honest.
+pub(crate) fn is_remote_bound(sym: c_uint, wcode: c_uint) -> bool {
+    !matches!(classify(sym, wcode), Key::Other | Key::PointerHidden)
+}
+
 pub fn is_bound(sym: c_uint, wcode: c_uint) -> bool {
-    classify(sym, wcode) != Key::Other
+    is_remote_bound(sym, wcode)
         // A LAB build binds one more key — the diagnostics trigger, which is configuration rather
         // than a constant (`nj_platform::labcfg::config`). It has to be here or pressing it would also wake
         // the player HUD and abort an armed click, which is precisely the effect this predicate
