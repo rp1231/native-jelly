@@ -1937,10 +1937,18 @@ fn poster_worker() {
                     fan::Got::Transient => transient = true,
                 }
             } else {
+                // Kept no larger than the box it was asked for: a host that ignores the size
+                // (AIOStreams' public image hosts) must not cost the texture pool more than the
+                // drawn size does. The disk keeps the bytes as they came.
+                let asked = client.artwork_box(&key_s);
                 let loaded = load_art(client, srv, &key_s, cache_gen, |b| {
-                    let (mut dw, mut dh) = (0, 0);
-                    let p = img::img_decode_rgba(b.as_ptr(), b.len() as c_int, &mut dw, &mut dh);
-                    (!p.is_null()).then_some((p, dw, dh))
+                    let (dw, dh, rgba) = img::img_decode_owned(b)?;
+                    let (dw, dh, rgba) = match asked {
+                        Some((bw, bh)) => img::shrink_to_box(dw, dh, rgba, bw, bh),
+                        None => (dw, dh, rgba),
+                    };
+                    let p = img::img_malloc_copy(&rgba, || format!("{dw}x{dh} artwork"));
+                    (!p.is_null()).then_some((p, dw as c_int, dh as c_int))
                 });
                 if let Some((p, dw, dh)) = loaded.art {
                     (px, w, h) = (p, dw, dh);
