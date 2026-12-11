@@ -648,11 +648,12 @@ unsafe fn ingress_token(app: &mut App, fr: &mut Frame, token: &str) -> bool {
     }
     // Keys and clicks use SDL's existing synthesis while coexistence lasts. Consume those
     // before a following direct text token, rather than moving all text ahead of all keys.
-    if super::bridge::text_field_owns_input(&app.pages) { drain_sdl(app, fr); }
-    if super::bridge::text_field_owns_input(&app.pages) {
-        if let Some(text) = token.strip_prefix("txt:") {
-            ingest_text(app, &text.replace('+', " "), crate::textinput::available(),
-                nj_machine::machine::Source::RemoteFifo);
+    let search = super::bridge::search_owns_input(&app.pages);
+    if search { drain_sdl(app, fr); }
+    if let Some(text) = token.strip_prefix("txt:") {
+        if !search && super::bridge::text_field_owns_input(&app.pages) { drain_sdl(app, fr); }
+        if super::bridge::text_field_owns_input(&app.pages) {
+            ingest_text(app, &text.replace('+', " "), nj_machine::machine::Source::RemoteFifo);
             return true;
         }
     }
@@ -680,8 +681,10 @@ pub(crate) fn pin_headless_hud(app: &mut App, now: u32, tab: Option<i32>) {
     }
 }
 
-fn ingest_text(app: &mut App, text: &str, panel: bool, source: nj_machine::machine::Source) {
+fn ingest_text(app: &mut App, text: &str, source: nj_machine::machine::Source) {
     if text.is_empty() { return; }
+    // Search alone adopts a keyboard that the platform opened without a matching request.
+    let panel = super::bridge::search_owns_input(&app.pages) && crate::textinput::available();
     let at = nj_machine::machine::Tick { ms: clock::now(), dt_us: 0 };
     app.rec.input(super::recorder::enc_text(text, panel, at, source));
     app.inputs.extend(text_inputs(text, panel, at, source));
@@ -1414,22 +1417,11 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             // already took every wheel tick on this route and returned.
         }
     } else if et == SDL_TEXTINPUT {
-        // The television's own keyboard committing text. Route-UNCONDITIONAL, and
-        // `textinput::on_event` queues unconditionally too — it does NOT check
-        // whether we asked for the panel, deliberately. This is the raw platform
-        // seam: SDL delivered a character because SDL believes text input is on, and
-        // discarding it against our own flag would silently eat REAL typing the first
-        // time the two disagree (a panel dismissed from outside the app, or any
-        // future caller that enables text events another way). Dropping input is the
-        // worse failure, so instead both leaks are closed downstream, where they can
-        // be closed completely: `textinput::start` clears the queue, so nothing typed
-        // before the field opened can arrive in it, and `MAX_PENDING` bounds a queue
-        // nobody drains. Gating here would also be a second, weaker copy of a rule
-        // that lives in one place — and it would flip a frame away from the field's
-        // own edit state, because the route changes at the fade floor.
+        // A platform commit goes to the keyboard owner. Search can also adopt the panel.
+        // The legacy queue is bounded and cleared when a keyboard session starts.
         if super::bridge::text_field_owns_input(&app.pages) {
             let text = crate::textinput::decode(&app.ev);
-            ingest_text(app, &text, crate::textinput::available(), nj_machine::machine::Source::Sdl);
+            ingest_text(app, &text, nj_machine::machine::Source::Sdl);
         } else {
             crate::textinput::on_event(&app.ev);
         }
@@ -2989,7 +2981,11 @@ unsafe fn replay_inject(app: &mut App, fr: &mut Frame, v: &serde_json::Value) {
             if !super::bridge::text_field_owns_input(&app.pages) {
                 log("replay: text has no owned text-field recipient");
             } else if let Some(events) = super::recorder::dec_text(v) {
-                app.inputs.extend(events);
+                let search = super::bridge::search_owns_input(&app.pages);
+                // Older recordings may attach the Search adoption edge to other fields.
+                app.inputs.extend(events.into_iter().filter(|event| {
+                    search || !matches!(event.kind, nj_machine::machine::InputKind::SystemKeyboard(true))
+                }));
                 nj_machine::idle::invalidate();
             } else { log("replay: malformed text input"); }
         }

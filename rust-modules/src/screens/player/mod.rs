@@ -2080,6 +2080,36 @@ mod step_ladder_tests {
         }
     }
 
+    #[test]
+    fn back_dismisses_the_visible_transport_then_exits_after_pointer_drift() {
+        let _g = nj_base::testlock::serial();
+        let mut page = PlayerScreen::new(ENTRY);
+        page.hud.until = 5_000;
+        let mut out = Vec::new();
+        let mut present = nj_machine::present::Present::new();
+        let mut motion = |page: &mut PlayerScreen, x: f32| {
+            let event = ScreenEvent::<TestHost>::Input(InputEvent {
+                kind: InputKind::Pointer { x, y: 200.0, hit: None },
+                at: Tick { ms: 1_000, dt_us: 0 },
+                source: Source::Sdl,
+            });
+            page.step(&event, &cx(), &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present));
+        };
+        motion(&mut page, 200.0);
+        assert_eq!(press(&mut page, 0, WCODE_BACK, Edge::Down), (Handled::Yes, vec![]));
+        motion(&mut page, 201.0);
+        motion(&mut page, 199.0);
+        assert!(page.hud.dismissed);
+        assert_eq!(press(&mut page, 0, WCODE_BACK, Edge::Down).1, vec![PlayerReq::Exit]);
+
+        let mut page = PlayerScreen::new(ENTRY);
+        motion(&mut page, 200.0);
+        assert!(press(&mut page, 0, WCODE_BACK, Edge::Down).1.is_empty());
+        motion(&mut page, 204.0);
+        assert!(!page.hud.dismissed);
+        assert!(press(&mut page, 0, WCODE_BACK, Edge::Down).1.is_empty());
+    }
+
     /// Port of `key_player_updown`: from the scrubber, UP walks to the control row and DOWN to the
     /// tabs; from either, the return trip goes back to the scrubber.
     #[test]
