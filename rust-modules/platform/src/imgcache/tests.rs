@@ -322,14 +322,17 @@ fn a_never_rechecked_entry_is_not_stale_however_old() {
         "/Items/abc/Images/Primary",
         "maxWidth=300&tag=t2",
         &[],
-        Freshness::AfterADay,
+        Freshness::Periodic,
     )
     .unwrap();
     {
         let mut index = cache.index.lock().unwrap();
         assert!(cache.write_locked(&mut index, &revalidated, b"data", old));
     }
-    assert!(cache.read_at(0, &revalidated).unwrap().stale, "the 24-hour rule still holds where asked for");
+    assert!(
+        cache.read_at(0, &revalidated).unwrap().stale,
+        "the 24-hour rule still holds where asked for"
+    );
 }
 
 #[test]

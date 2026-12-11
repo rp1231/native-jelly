@@ -844,7 +844,10 @@ impl Client {
     /// **Where a built artwork request is kept in the artwork cache**, or `None` when it may not be
     /// kept. A Jellyfin server's request is judged by [`crate::jf::images::artwork_cache_key`]; any
     /// other is a Plex transcode request, filed under the server's persistent identity.
-    pub(crate) fn artwork_cache_key(&self, request: &str) -> Option<nj_platform::imgcache::DiskKey> {
+    pub(crate) fn artwork_cache_key(
+        &self,
+        request: &str,
+    ) -> Option<nj_platform::imgcache::DiskKey> {
         if self.jf().is_some() {
             return crate::jf::images::artwork_cache_key(&self.origin, request);
         }
@@ -1332,7 +1335,12 @@ mod tests {
         Client::new(ServerId::from_raw(5), "", origin, "tok", "cid-42")
     }
 
-    const JF_POSTER: &str = "/Items/a11101000002b443b0ffffffff000000/Images/Primary?maxWidth=300&maxHeight=450&quality=90&tag=-2ELfPLauD51cG9zdGVyL3NtYWxsL3R0NDUzNjgyNDAvaW1n";
+    const JF_ITEM: &str = "/Items/a11101000002b443b0ffffffff000000/Images/Primary";
+    const JF_POSTER: &str = concat!(
+        "/Items/a11101000002b443b0ffffffff000000/Images/Primary",
+        "?maxWidth=300&maxHeight=450&quality=90",
+        "&tag=-2ELfPLauD51cG9zdGVyL3NtYWxsL3R0NDUzNjgyNDAvaW1n"
+    );
 
     /// Jellyfin artwork used to be refetched every time a poster left graphics memory, because
     /// only Plex's `/photo/:/transcode` requests were given a place in the artwork cache.
@@ -1340,8 +1348,11 @@ mod tests {
     fn tagged_jellyfin_artwork_has_an_artwork_cache_key_and_untagged_has_none() {
         let c = a_jf_client("https://jf-art-tagged.test/jellyfin");
         assert!(c.artwork_cache_key(JF_POSTER).is_some(), "a tagged poster is cached");
-        let untagged = "/Items/a11101000002b443b0ffffffff000000/Images/Primary?maxWidth=300&maxHeight=450&quality=90";
-        assert!(c.artwork_cache_key(untagged).is_none(), "an untagged poster could change under its key");
+        let untagged = format!("{JF_ITEM}?maxWidth=300&maxHeight=450&quality=90");
+        assert!(
+            c.artwork_cache_key(&untagged).is_none(),
+            "an untagged poster could change under its key"
+        );
     }
 
     /// Anything that changes the picture changes the key; what only re-spells the request does not.
@@ -1360,37 +1371,59 @@ mod tests {
         ] {
             assert_ne!(key, c.artwork_cache_key(&other).unwrap(), "{other}");
         }
-        let same = "/Items/a11101000002b443b0ffffffff000000/Images/Primary?tag=-2ELfPLauD51cG9zdGVyL3NtYWxsL3R0NDUzNjgyNDAvaW1n&quality=90&api_key=secret&maxHeight=450&maxWidth=300";
-        assert_eq!(key, c.artwork_cache_key(same).unwrap(), "order and api_key do not name a picture");
+        let same = format!(
+            "{JF_ITEM}?tag=-2ELfPLauD51cG9zdGVyL3NtYWxsL3R0NDUzNjgyNDAvaW1n\
+             &quality=90&api_key=secret&maxHeight=450&maxWidth=300"
+        );
+        assert_eq!(
+            key,
+            c.artwork_cache_key(&same).unwrap(),
+            "order and api_key do not name a picture"
+        );
 
         let at_root = a_jf_client("https://jf-art-keys.test");
         let elsewhere = a_jf_client("https://jf-art-keys-2.test/jellyfin");
-        assert_ne!(key, at_root.artwork_cache_key(JF_POSTER).unwrap(), "a mount is part of where the server is");
-        assert_ne!(key, elsewhere.artwork_cache_key(JF_POSTER).unwrap(), "another server's picture is another picture");
+        assert_ne!(
+            key,
+            at_root.artwork_cache_key(JF_POSTER).unwrap(),
+            "a mount is part of where the server is"
+        );
+        assert_ne!(
+            key,
+            elsewhere.artwork_cache_key(JF_POSTER).unwrap(),
+            "another server's picture is another picture"
+        );
     }
 
     /// An avatar is artwork too, under the same rule; a request that is not artwork is never kept.
     #[test]
     fn jellyfin_avatars_are_kept_and_other_requests_are_not() {
         let c = a_jf_client("https://jf-art-avatar.test/jellyfin");
-        assert!(c.artwork_cache_key("/UserImage?userId=u1&maxWidth=96&maxHeight=96&quality=90&tag=abc").is_some());
-        assert!(c.artwork_cache_key("/UserImage?userId=u1&maxWidth=96&maxHeight=96&quality=90").is_none());
+        let avatar = "/UserImage?userId=u1&maxWidth=96&maxHeight=96&quality=90";
+        assert!(c.artwork_cache_key(&format!("{avatar}&tag=abc")).is_some());
+        assert!(c.artwork_cache_key(avatar).is_none());
         assert!(c.artwork_cache_key("/Items/abc/PlaybackInfo?tag=x").is_none());
-        assert!(c.artwork_cache_key("/Items/a11101000002b443b0ffffffff000000/Images/Primary").is_none());
+        assert!(c.artwork_cache_key(JF_ITEM).is_none());
     }
 
     /// A Plex server's transcode requests keep the artwork cache they always had.
     #[test]
     fn a_plex_servers_transcode_requests_are_still_kept() {
         let c = a_client("mach-A", "tok-a");
-        let transcode = "/photo/:/transcode?width=250&height=375&minSize=1&url=%2Flibrary%2Fmetadata%2F42%2Fthumb%2F1&X-Plex-Token=t";
+        let transcode = concat!(
+            "/photo/:/transcode?width=250&height=375&minSize=1",
+            "&url=%2Flibrary%2Fmetadata%2F42%2Fthumb%2F1&X-Plex-Token=t"
+        );
         assert!(c.artwork_cache_key(transcode).is_some());
         assert_eq!(
             c.artwork_cache_key(transcode),
             c.artwork_cache_key(&transcode.replace("X-Plex-Token=t", "X-Plex-Token=other")),
             "the token never names a picture"
         );
-        assert!(c.artwork_cache_key(JF_POSTER).is_none(), "a Plex server is not asked for Jellyfin paths");
+        assert!(
+            c.artwork_cache_key(JF_POSTER).is_none(),
+            "a Plex server is not asked for Jellyfin paths"
+        );
     }
 }
 

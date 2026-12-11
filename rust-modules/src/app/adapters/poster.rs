@@ -1694,7 +1694,6 @@ fn fetch_image(client: &crate::catalog::Client, path: &str) -> Option<Vec<u8>> {
     client.fetch_built(path)
 }
 
-
 /// Diagnostic snapshot only: reading counters must never initialize or scan the disk cache
 /// on the frame thread. The two demand workers are the only callers that open it.
 pub(crate) fn log_cache_stats() {

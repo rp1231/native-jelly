@@ -157,9 +157,10 @@ pub fn artwork_cache_key(
     let (path, query) = request.split_once('?')?;
     let artwork = path == "/UserImage"
         || (path.starts_with("/Items/") && path.contains("/Images/"));
-    let tagged = query
-        .split('&')
-        .any(|p| p.split_once('=').is_some_and(|(k, v)| k.eq_ignore_ascii_case("tag") && !v.is_empty()));
+    let tagged = query.split('&').any(|p| {
+        p.split_once('=')
+            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("tag") && !v.is_empty())
+    });
     if !artwork || !tagged {
         return None;
     }
