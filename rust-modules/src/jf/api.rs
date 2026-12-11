@@ -495,12 +495,13 @@ impl<'a> Jf<'a> {
             }
             total = Some(result.total_record_count);
             for item in &result.items {
-                append_rail_band(&mut rows, rail_band(item, band));
+                append_rail_band(&mut rows, rail_band(item, band), 1);
             }
             start += result.items.len() as i64;
             if start == result.total_record_count { break; }
             if result.items.is_empty() || start > result.total_record_count { return None; }
         }
+        let rows = calendar_bands(rows, band);
         Some(MediaContainer { size: rows.len() as i64, directory: rows, ..Default::default() })
     }
 
@@ -537,7 +538,7 @@ impl<'a> Jf<'a> {
                     .b("EnableUserData", false), filters))?;
                 let mut out: Vec<LibrarySection> = Vec::new();
                 for it in &r.items {
-                    append_rail_band(&mut out, rail_band(it, RailSort::Title));
+                    append_rail_band(&mut out, rail_band(it, RailSort::Title), 1);
                 }
                 out
             }
@@ -961,20 +962,17 @@ impl<'a> Jf<'a> {
     }
 }
 
+fn rail_year(date: &str) -> Option<i64> {
+    let year = date.get(..4)?.parse().ok()?;
+    (1800..=2100).contains(&year).then_some(year)
+}
+
 fn rail_band(item: &BaseItemDto, sort: RailSort) -> String {
-    fn year_of(date: Option<&str>) -> Option<i64> {
-        date?.get(..4)?.parse().ok()
-    }
-    fn release(year: Option<i64>) -> Option<String> {
-        let year = year.filter(|year| (1800..=2100).contains(year))?;
-        Some(if year >= 2000 { year.to_string() } else { format!("{}s", year / 10 * 10) })
-    }
     fn date_band(date: Option<&str>) -> Option<String> {
         let date = date?;
-        let year = year_of(Some(date))?;
+        let year = rail_year(date)?;
         let month: u8 = date.get(5..7)?.parse().ok()?;
-        if !(1..=12).contains(&month) || !(1900..=2100).contains(&year) { return None; }
-        Some(format!("{year}-{month:02}"))
+        (1..=12).contains(&month).then(|| format!("{year}-{month:02}"))
     }
 
     let value = match sort {
@@ -991,7 +989,7 @@ fn rail_band(item: &BaseItemDto, sort: RailSort) -> String {
             })
         }
         RailSort::Duration => item.run_time_ticks.filter(|ticks| *ticks > 0).map(|ticks| {
-            match ticks / 600_000_000 {
+            match super::ticks::to_secs(ticks) / 60 {
                 180.. => "3h+",
                 150..=179 => "2½h",
                 120..=149 => "2h",
@@ -1015,19 +1013,39 @@ fn rail_band(item: &BaseItemDto, sort: RailSort) -> String {
         }),
         RailSort::DateAdded => date_band(item.date_created.as_deref()),
         RailSort::DatePlayed => date_band(item.user_data.as_ref().and_then(|data| data.last_played_date.as_deref())),
-        RailSort::ReleaseDate => release(year_of(item.premiere_date.as_deref())),
-        RailSort::ReleaseYear => release(item.production_year),
+        RailSort::ReleaseDate => item.premiere_date.as_deref().and_then(rail_year).map(|year| year.to_string()),
+        RailSort::ReleaseYear => item.production_year.filter(|year| (1800..=2100).contains(year))
+            .map(|year| year.to_string()),
     };
     value.unwrap_or_else(|| "–".into())
 }
 
-fn append_rail_band(rows: &mut Vec<LibrarySection>, label: String) {
+fn append_rail_band(rows: &mut Vec<LibrarySection>, label: String, count: i64) {
     match rows.last_mut() {
-        Some(last) if last.title == label => last.size += 1,
+        Some(last) if last.title == label => last.size += count,
         _ => rows.push(LibrarySection {
-            key: label.clone(), title: label, size: 1, ..Default::default()
+            key: label.clone(), title: label, size: count, ..Default::default()
         }),
     }
+}
+
+/// Keep months in the newest year present, then years and decades. Compress only adjacent
+/// runs so ascending and descending rails still describe their own listing offsets.
+fn calendar_bands(rows: Vec<LibrarySection>, sort: RailSort) -> Vec<LibrarySection> {
+    if !matches!(sort, RailSort::DateAdded | RailSort::DatePlayed | RailSort::ReleaseDate | RailSort::ReleaseYear) {
+        return rows;
+    }
+    let Some(newest) = rows.iter().filter_map(|row| rail_year(&row.title)).max() else { return rows; };
+    let mut bands = Vec::new();
+    for row in rows {
+        let label = match rail_year(&row.title) {
+            Some(year) if year < newest - 9 => format!("{}s", year / 10 * 10),
+            Some(year) if year < newest => year.to_string(),
+            _ => row.title,
+        };
+        append_rail_band(&mut bands, label, row.size);
+    }
+    bands
 }
 
 /// A person search hit as the search shelf's tag row.
