@@ -1107,7 +1107,7 @@ fn the_codec_parameters_name_the_packets_framing() {
 //
 // A remux that dropped the record but kept the RPUs: the scan reports what the RPUs say, once.
 
-use crate::player::vp9_hdr::{TRC_HLG, TRC_PQ};
+use crate::ff::{TRC_HLG, TRC_PQ};
 const TRC_BT709: c_int = 1;
 const LEN4: NalFraming = NalFraming::Length(4);
 

@@ -581,6 +581,15 @@ pub const AV_PKT_DATA_DOVI_CONF: c_int = 29;
 /// the same file; a bump that moves them has to change both.
 pub const AV_PKT_DATA_MASTERING_DISPLAY_METADATA: c_int = 20;
 pub const AV_PKT_DATA_CONTENT_LIGHT_LEVEL: c_int = 22;
+/// `AVCodecParameters.color_trc` values (`AVColorTransferCharacteristic`, the H.273 transfer
+/// code points): `AVCOL_TRC_RESERVED0`, no transfer stated.
+pub const TRC_RESERVED0: c_int = 0;
+/// `AVCOL_TRC_UNSPECIFIED`.
+pub const TRC_UNSPECIFIED: c_int = 2;
+/// `AVCOL_TRC_SMPTE2084`: the PQ transfer function, i.e. HDR10 when carried with BT.2020.
+pub const TRC_PQ: c_int = 16;
+/// `AVCOL_TRC_ARIB_STD_B67`: HLG.
+pub const TRC_HLG: c_int = 18;
 
 // ---- AVStream field accessors, at the constants above. Read by offset rather than modelled:
 // the struct is large, mostly internal, and only three fields are wanted. ----
@@ -3702,7 +3711,6 @@ impl RpuOnlyScan {
         if rpu.el_type.is_some() {
             return None;
         }
-        use crate::player::vp9_hdr::{TRC_HLG, TRC_PQ};
         let bl_compat = match (rpu.dovi_profile, self.trc) {
             (5, _) => 0,
             (8, TRC_PQ) => 1,
@@ -3717,7 +3725,6 @@ impl RpuOnlyScan {
 /// (a Matroska remux with no `Colour` element reports 2), the first SPS's VUI in `param_sets`
 /// (Annex-B, as [`parse_extradata`] builds them). The second value says the SPS gave it.
 pub(crate) fn stream_transfer(container: c_int, param_sets: &[u8]) -> (c_int, bool) {
-    use crate::player::vp9_hdr::{TRC_RESERVED0, TRC_UNSPECIFIED};
     if !matches!(container, TRC_RESERVED0 | TRC_UNSPECIFIED) {
         return (container, false);
     }
@@ -3940,8 +3947,6 @@ fn dv_active_area_is_foreign(
     foreign_seen || !dv_active_area_fits(w, h, l, r, t, b)
 }
 
-static DV_AREA_CLEARED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-
 /// Per-stream state for clearing foreign Dolby Vision Level 5 active-area offsets.
 #[derive(Default)]
 struct DvActiveArea {
@@ -3991,10 +3996,9 @@ fn clear_foreign_active_area(
     area.foreign_seen = true;
     if rpu.crop().is_ok() {
         area.cleared += 1;
-        let total = DV_AREA_CLEARED.fetch_add(1, Ordering::Relaxed) + 1;
         if area.cleared <= 3 || area.cleared % 5000 == 0 {
             nj_base::eventlog::log(&format!(
-                "ff: cleared foreign DV Level 5 active area ({l},{r},{t},{b}) on {}x{} (#{} / total {total})",
+                "ff: cleared foreign DV Level 5 active area ({l},{r},{t},{b}) on {}x{} (#{})",
                 area.width, area.height, area.cleared
             ));
         }
