@@ -364,6 +364,138 @@ fn an_unarmed_feed_is_untouched_by_the_conversion() {
     );
 }
 
+// -- Dolby Vision Level 5 active-area clearing ----------------------------------------
+
+#[test]
+fn dv_active_area_fits_checks_bounds_and_aspect_ratio() {
+    // 16:9 4K with 2.39:1 letterbox bars (top=276, bottom=277 -> 3840x1607, ~2.39:1) fits.
+    assert!(dv_active_area_fits(3840, 2160, 0, 0, 276, 277));
+    // All-zero offsets fit on any non-zero raster.
+    assert!(dv_active_area_fits(1920, 802, 0, 0, 0, 0));
+    // Exact aspect bounds: 3:1 widest and 1:2 narrowest.
+    assert!(dv_active_area_fits(300, 300, 0, 0, 100, 100)); // 300x100 = 3:1
+    assert!(!dv_active_area_fits(300, 300, 0, 0, 100, 101)); // 300x99 > 3:1
+    assert!(dv_active_area_fits(300, 300, 100, 100, 50, 50)); // 100x200 = 1:2
+    assert!(!dv_active_area_fits(300, 300, 100, 101, 50, 50)); // 99x200 < 1:2
+    // Offsets consuming the whole frame or exceeding it do not fit.
+    assert!(!dv_active_area_fits(1920, 1080, 0, 0, 540, 540));
+    assert!(!dv_active_area_fits(1920, 1080, 960, 960, 0, 0));
+    assert!(!dv_active_area_fits(0, 0, 0, 0, 0, 0));
+}
+
+#[test]
+fn dv_active_area_is_foreign_detects_cropped_rasters_implausible_bars_and_latches() {
+    // All-zero offsets are never foreign, even on a cropped non-16:9 raster.
+    assert!(!dv_active_area_is_foreign(1920, 802, 0, 0, 0, 0, false));
+    assert!(!dv_active_area_is_foreign(1920, 802, 0, 0, 0, 0, true));
+    // Non-16:9 raster with non-zero offsets is always foreign.
+    assert!(dv_active_area_is_foreign(1920, 802, 0, 0, 276, 277, false));
+    assert!(dv_active_area_is_foreign(1920, 802, 0, 0, 1, 0, false));
+    // 16:9 raster with plausible letterbox offsets is not foreign unless already latched.
+    assert!(!dv_active_area_is_foreign(3840, 2160, 0, 0, 276, 277, false));
+    assert!(dv_active_area_is_foreign(3840, 2160, 0, 0, 276, 277, true));
+    // 16:9 raster with implausible offsets (collapsing picture) is foreign.
+    assert!(dv_active_area_is_foreign(3840, 2160, 0, 0, 1000, 1000, false));
+    // Unknown dimensions (0x0) are never treated as foreign.
+    assert!(!dv_active_area_is_foreign(0, 0, 0, 0, 276, 277, false));
+}
+
+#[test]
+fn fit_active_area_clears_foreign_level5_and_latches_for_stream() {
+    let mut area = DvActiveArea::new(1920, 802);
+    let foreign = rpu_with_l5(0, 0, 276, 277);
+    let cleared = fit_active_area(&foreign, &mut area).expect("non-16:9 L5 must be cleared");
+    assert_eq!(&cleared[..2], &[0x7C, 0x01]);
+    let parsed = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(&cleared).unwrap();
+    assert_eq!(dv_rpu_active_area(&parsed), Some((0, 0, 0, 0)));
+    assert!(area.foreign_seen);
+    assert_eq!(area.cleared, 1);
+
+    let zeroed = rpu_with_l5(0, 0, 0, 0);
+    assert_eq!(fit_active_area(&zeroed, &mut area), None);
+}
+
+#[test]
+fn fit_active_area_preserves_valid_16_9_letterbox_until_implausible_frame_latches() {
+    let mut area = DvActiveArea::new(3840, 2160);
+    let valid_bar = rpu_with_l5(0, 0, 276, 277);
+    assert_eq!(fit_active_area(&valid_bar, &mut area), None);
+    assert!(!area.foreign_seen);
+
+    let implausible = rpu_with_l5(0, 0, 1000, 1000);
+    let cleared = fit_active_area(&implausible, &mut area).expect("implausible L5 must clear");
+    let parsed = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(&cleared).unwrap();
+    assert_eq!(dv_rpu_active_area(&parsed), Some((0, 0, 0, 0)));
+    assert!(area.foreign_seen);
+
+    // Once latched, even plausible bars on 16:9 are cleared for the rest of the stream.
+    let cleared_latched = fit_active_area(&valid_bar, &mut area).expect("latched stream clears");
+    let parsed2 =
+        dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(&cleared_latched).unwrap();
+    assert_eq!(dv_rpu_active_area(&parsed2), Some((0, 0, 0, 0)));
+    assert_eq!(area.cleared, 2);
+}
+
+#[test]
+fn fit_active_area_ignores_unparseable_rpu_and_unknown_dimensions() {
+    let mut area = DvActiveArea::new(1920, 802);
+    assert_eq!(fit_active_area(&[0x7C, 0x01, 0x00, 0x00, 0x00], &mut area), None);
+    assert!(!area.foreign_seen);
+
+    let mut unknown = DvActiveArea::new(0, 0);
+    let foreign = rpu_with_l5(0, 0, 276, 277);
+    assert_eq!(fit_active_area(&foreign, &mut unknown), None);
+}
+
+#[test]
+fn packet_to_annexb_clears_foreign_level5_on_passthrough_hevc_and_keeps_valid_16_9() {
+    let vcl = [0x02u8, 0x01, 0xAA];
+    let foreign_rpu = rpu_with_l5(0, 0, 276, 277);
+    let buf = avcc(&[&vcl, &foreign_rpu]);
+
+    // Cropped 1920x802: RPU is rewritten with zeroed L5.
+    let mut area_cropped = DvActiveArea::new(1920, 802);
+    let (_, out_cropped) = to_annexb_dv(&buf, &mut DvP7Conversion::default(), &mut area_cropped);
+    let expected_rpu = fit_active_area(&foreign_rpu, &mut DvActiveArea::new(1920, 802)).unwrap();
+    let mut want_cropped = vec![0, 0, 0, 1, 0x02, 0x01, 0xAA, 0, 0, 0, 1];
+    want_cropped.extend_from_slice(&expected_rpu);
+    assert_eq!(out_cropped, want_cropped);
+    assert_eq!(area_cropped.cleared, 1);
+
+    // 16:9 3840x2160: RPU passes through byte-for-byte untouched.
+    let mut area_full = DvActiveArea::new(3840, 2160);
+    let (_, out_full) = to_annexb_dv(&buf, &mut DvP7Conversion::default(), &mut area_full);
+    let mut want_full = vec![0, 0, 0, 1, 0x02, 0x01, 0xAA, 0, 0, 0, 1];
+    want_full.extend_from_slice(&foreign_rpu);
+    assert_eq!(out_full, want_full);
+    assert_eq!(area_full.cleared, 0);
+}
+
+#[test]
+fn packet_to_annexb_clears_foreign_level5_after_p7_to_p81_conversion() {
+    let vcl = [0x02u8, 0x01, 0xAA];
+    let el_wrapped = [0x7Eu8, 0x01, 0x02, 0x01, 0xBB];
+    let orig_p7 = rpu_fixture_nal(include_bytes!("../../tests/fixtures/dovi-p7-mel-rpu.bin"));
+    let mut p7_rpu = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(&orig_p7).unwrap();
+    p7_rpu.set_active_area_offsets(0, 0, 276, 277).unwrap();
+    let p7_foreign = p7_rpu.write_hevc_unspec62_nalu().unwrap();
+
+    let buf = avcc(&[&vcl, &el_wrapped, &p7_foreign]);
+    let mut p7 = DvP7Conversion::new(true);
+    let mut area = DvActiveArea::new(1920, 802);
+    let (_, out) = to_annexb_dv(&buf, &mut p7, &mut area);
+
+    // VCL + rewritten P8.1 RPU with zeroed L5; EL dropped.
+    assert!(out.starts_with(&[0, 0, 0, 1, 0x02, 0x01, 0xAA, 0, 0, 0, 1, 0x7C, 0x01]));
+    let emitted_rpu = &out[11..];
+    let parsed = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(emitted_rpu).unwrap();
+    assert_eq!(parsed.dovi_profile, 8);
+    assert_eq!(dv_rpu_active_area(&parsed), Some((0, 0, 0, 0)));
+    assert_eq!(p7.el_dropped, 1);
+    assert_eq!(p7.rpu_rewritten, 1);
+    assert_eq!(area.cleared, 1);
+}
+
 // -- AV1: leb128 ----------------------------------------------------------------------
 
 #[test]
@@ -937,7 +1069,7 @@ fn an_annex_b_access_unit_with_no_avcc_record_is_fed_whole() {
     let (param, framing) = unsafe { parse_extradata(std::ptr::null(), 0, false) };
     assert_eq!(framing, NalFraming::AnnexB, "no avcC record: the packets carry start codes");
     let mut out = Vec::new();
-    let key = unsafe { packet_to_annexb(au.as_ptr(), au.len(), framing, false, &mut DvP7Conversion::default(), true, &param, &mut out) };
+    let key = unsafe { packet_to_annexb(au.as_ptr(), au.len(), framing, false, &mut DvP7Conversion::default(), &mut DvActiveArea::default(), true, &param, &mut out) };
     assert!(key.is_key(), "the IDR makes it a keyframe");
     let want: Vec<u8> = [
         &[0u8, 0, 0, 1, 0x09, 0xF0][..],
@@ -966,7 +1098,7 @@ fn the_codec_parameters_name_the_packets_framing() {
     // A bare P-slice behind it is fed whole and is no keyframe.
     let mut out = Vec::new();
     let p = [0u8, 0, 1, 0x41, 0x9A, 0x02];
-    let key = unsafe { packet_to_annexb(p.as_ptr(), p.len(), framing, false, &mut DvP7Conversion::default(), false, &param, &mut out) };
+    let key = unsafe { packet_to_annexb(p.as_ptr(), p.len(), framing, false, &mut DvP7Conversion::default(), &mut DvActiveArea::default(), false, &param, &mut out) };
     assert!(!key.is_key());
     assert_eq!(out, [0, 0, 0, 1, 0x41, 0x9A, 0x02]);
 }

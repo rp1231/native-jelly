@@ -3623,6 +3623,123 @@ fn rewrite_dv_rpu_p7_to_p81(nal: &[u8]) -> Option<Vec<u8>> {
     rpu.write_hevc_unspec62_nalu().ok()
 }
 
+const DV_AREA_WIDEST: (u64, u64) = (3, 1);
+const DV_AREA_NARROWEST: (u64, u64) = (1, 2);
+const DV_FULL_FRAME: (u64, u64) = (16, 9);
+
+/// True when Level 5 active-area offsets leave a positive picture region inside `w x h` whose
+/// aspect ratio stays within `[1:2, 3:1]`.
+fn dv_active_area_fits(w: u32, h: u32, l: u16, r: u16, t: u16, b: u16) -> bool {
+    let (w, h) = (w as u64, h as u64);
+    let lr = l as u64 + r as u64;
+    let tb = t as u64 + b as u64;
+    if lr >= w || tb >= h {
+        return false;
+    }
+    let aw = w - lr;
+    let ah = h - tb;
+    aw * DV_AREA_NARROWEST.1 >= ah * DV_AREA_NARROWEST.0
+        && aw * DV_AREA_WIDEST.1 <= ah * DV_AREA_WIDEST.0
+}
+
+/// True when non-zero Level 5 active-area offsets cannot describe the encoded raster `w x h`
+/// (e.g. a cropped re-encode carrying its 16:9 master's letterbox bars) or `foreign_seen` has
+/// already latched for the stream.
+fn dv_active_area_is_foreign(
+    w: u32,
+    h: u32,
+    l: u16,
+    r: u16,
+    t: u16,
+    b: u16,
+    foreign_seen: bool,
+) -> bool {
+    if (l | r | t | b) == 0 || w == 0 || h == 0 {
+        return false;
+    }
+    if (w as u64) * DV_FULL_FRAME.1 != (h as u64) * DV_FULL_FRAME.0 {
+        return true;
+    }
+    foreign_seen || !dv_active_area_fits(w, h, l, r, t, b)
+}
+
+static DV_AREA_CLEARED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Per-stream state for clearing foreign Dolby Vision Level 5 active-area offsets.
+#[derive(Default)]
+struct DvActiveArea {
+    width: u32,
+    height: u32,
+    foreign_seen: bool,
+    cleared: u64,
+}
+
+impl DvActiveArea {
+    fn new(width: i32, height: i32) -> Self {
+        let (w, h) = if width > 0 && height > 0 {
+            (width as u32, height as u32)
+        } else {
+            (0, 0)
+        };
+        Self { width: w, height: h, ..Self::default() }
+    }
+}
+
+/// Extract Level 5 active-area offsets `(left, right, top, bottom)` from a parsed RPU, if present.
+fn dv_rpu_active_area(rpu: &dolby_vision::rpu::dovi_rpu::DoviRpu) -> Option<(u16, u16, u16, u16)> {
+    let dm = rpu.vdr_dm_data.as_ref()?;
+    match dm.get_block(5)? {
+        dolby_vision::rpu::extension_metadata::blocks::ExtMetadataBlock::Level5(b) => {
+            Some(b.get_offsets())
+        }
+        _ => None,
+    }
+}
+
+/// Clear Level 5 offsets in `rpu` when they cannot describe `area`'s raster, latching
+/// `area.foreign_seen` for the rest of the stream.
+fn clear_foreign_active_area(
+    rpu: &mut dolby_vision::rpu::dovi_rpu::DoviRpu,
+    area: &mut DvActiveArea,
+) -> bool {
+    if area.width == 0 || area.height == 0 {
+        return false;
+    }
+    let Some((l, r, t, b)) = dv_rpu_active_area(rpu) else {
+        return false;
+    };
+    if !dv_active_area_is_foreign(area.width, area.height, l, r, t, b, area.foreign_seen) {
+        return false;
+    }
+    area.foreign_seen = true;
+    if rpu.crop().is_ok() {
+        area.cleared += 1;
+        let total = DV_AREA_CLEARED.fetch_add(1, Ordering::Relaxed) + 1;
+        if area.cleared <= 3 || area.cleared % 5000 == 0 {
+            nj_base::eventlog::log(&format!(
+                "ff: cleared foreign DV Level 5 active area ({l},{r},{t},{b}) on {}x{} (#{} / total {total})",
+                area.width, area.height, area.cleared
+            ));
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Inspect an HEVC `UNSPEC62` RPU NAL and re-serialize it with zeroed Level 5 offsets if its
+/// active area is foreign to `area`. Returns `None` when the RPU is valid as-is or unparseable.
+fn fit_active_area(nal: &[u8], area: &mut DvActiveArea) -> Option<Vec<u8>> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    let mut rpu = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(nal).ok()?;
+    if !clear_foreign_active_area(&mut rpu, area) {
+        return None;
+    }
+    rpu.write_hevc_unspec62_nalu().ok()
+}
+
 /// What to do with one HEVC NAL on its way to the decoder.
 #[derive(Debug, PartialEq, Eq)]
 enum SeiStrip {
@@ -3847,6 +3964,7 @@ unsafe fn packet_to_annexb(
     framing: NalFraming,
     is_hevc: bool,
     dv_p7: &mut DvP7Conversion,
+    dv_area: &mut DvActiveArea,
     container_key: bool,
     param: &[u8],
     out: &mut Vec<u8>,
@@ -3906,7 +4024,10 @@ unsafe fn packet_to_annexb(
             }
             if ((nal[0] >> 1) & 0x3f) == HEVC_NAL_DV_RPU {
                 match rewrite_dv_rpu_p7_to_p81(nal) {
-                    Some(rpu) => {
+                    Some(mut rpu) => {
+                        if let Some(fitted) = fit_active_area(&rpu, dv_area) {
+                            rpu = fitted;
+                        }
                         dv_p7.rpu_rewritten += 1;
                         let n = dv_p7.rpu_rewritten;
                         if n <= 3 || n % 5000 == 0 {
@@ -3934,20 +4055,27 @@ unsafe fn packet_to_annexb(
         let mut nal = nal;
         let rewritten;
         if is_hevc {
-            match strip_hdr10plus_sei(nal) {
-                SeiStrip::Keep => {}
-                strip => {
-                    let n = SEI_STRIPPED.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n <= 3 || n % 500 == 0 {
-                        crate::player::log(&format!("ff: stripped HDR10+ SEI #{n} ({nl} bytes)"));
-                    }
-                    match strip {
-                        SeiStrip::Rewrite(v) => {
-                            rewritten = v;
-                            nal = &rewritten;
+            if ((nal[0] >> 1) & 0x3f) == HEVC_NAL_DV_RPU {
+                if let Some(fitted) = fit_active_area(nal, dv_area) {
+                    rewritten = fitted;
+                    nal = &rewritten;
+                }
+            } else {
+                match strip_hdr10plus_sei(nal) {
+                    SeiStrip::Keep => {}
+                    strip => {
+                        let n = SEI_STRIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n <= 3 || n % 500 == 0 {
+                            crate::player::log(&format!("ff: stripped HDR10+ SEI #{n} ({nl} bytes)"));
                         }
-                        _ => {
-                            continue;
+                        match strip {
+                            SeiStrip::Rewrite(v) => {
+                                rewritten = v;
+                                nal = &rewritten;
+                            }
+                            _ => {
+                                continue;
+                            }
                         }
                     }
                 }
@@ -9810,6 +9938,7 @@ pub(crate) fn demux(
                     );
                 }
                 let mut dv_conversion = DvP7Conversion::new(dv_p7);
+                let mut dv_area = DvActiveArea::new((*vcp).width, (*vcp).height);
                 let is_av1 = framing == VideoFraming::Av1;
                 let is_vp9 = framing == VideoFraming::Vp9;
                 let (param_blob, nal_framing) = if is_av1 || is_vp9 {
@@ -9973,6 +10102,7 @@ pub(crate) fn demux(
                                 nal_framing,
                                 is_hevc,
                                 &mut dv_conversion,
+                                &mut dv_area,
                                 (*pkt).flags & AV_PKT_FLAG_KEY != 0,
                                 &param_blob,
                                 &mut aubuf,
