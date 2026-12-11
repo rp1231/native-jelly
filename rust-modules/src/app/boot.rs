@@ -545,10 +545,7 @@ mod cursor_door_tests {
         }
         assert_eq!(LG.with(|l| l.borrow().clone()), [0]);
     }
-
-
 }
-
 
 /// Advance the once-per-second LOOP-RATE window: bump `iters_ct` and, when a full second has
 /// elapsed, recompute `loop_shown`, reset the window, and return `true` so the caller logs the

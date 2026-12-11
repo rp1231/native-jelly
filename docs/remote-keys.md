@@ -128,7 +128,7 @@ before `SDL_Init` (§5).
 
 | Code | Field | `Key` | What it does |
 | --- | --- | --- | --- |
-| `484` (`0x1e4`) | `wcode` | `PointerHidden` | the Magic Remote reporting its pointer auto-hid. The ladder's arm has an empty body — the press is consumed there rather than reaching the arms below. evdev 614, an LG-private code and not a key. |
+| `484` (`0x1e4`) | `wcode` | `PointerHidden` | the Magic Remote reporting its pointer auto-hid. The event stops pointer edge scrolling and leaves HUD and focus state alone. evdev 614, an LG-private code and not a key. |
 
 ### Reachable but deliberately unbound
 
@@ -339,6 +339,17 @@ Four things one run should settle: **HOME** (does 269 arrive, §5), **LIVE** (wh
 whether **461** and **412 / 417 / 413 / 415 / 402** ever fire (§2, §4.2), and the whole of #26.
 
 ---
+
+### Back and the pointer during playback
+
+Back dismisses the visible transport and hides the cursor. A subsequent Back exits playback.
+Pointer motion wakes the transport after four logical pixels of movement from the position at
+dismissal. If no pointer position is known, the first motion establishes that position. Stop
+still exits in one press.
+
+LG's cursor API handles cursor visibility when available. Older SDL builds use a transparent
+cursor until motion passes the gate. A click while that cursor is installed is translated to an
+OK down/up pair so it follows the remote's focused-control behavior.
 
 ## 8. BACK on the entry page — issues #16-#18 implemented 2026-09-03, all four roots covered 2026-09-07
 

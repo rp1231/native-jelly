@@ -177,10 +177,11 @@ round-trips these events. Screen keyboard requests are distinct from OS observat
 binds accepted requests to the requesting instance, rejects stale opens/closes, then invokes the
 main-thread adapter's existing `textinput::start/stop` operations. Cover and suspend release that
 binding. Both the binding and queued keyboard requests are included in the state hash.
-The owned path normalizes SDL and FIFO commits at ingress, before later edit keys, and uses
-`adopt` (never `start`) for a panel observation. Text recording preserves commit boundaries,
-original timing/source, and the observed panel capability, and replay reuses that observation
-rather than probing its current platform.
+SDL and FIFO commits at ingress go to Search when it is the active page, or to the field
+that owns the open keyboard. Search can adopt a panel the platform already opened. Other fields
+receive commits during their own keyboard session, without an adoption event that could reopen a
+field closed by an earlier key in the batch. Text recordings retain commit boundaries, timing,
+source and Search's panel observation for replay.
 
 **Live cutover is finished.** `AppArg::Search` mounts `screens::search::SearchScreen`
 unconditionally — there is no `AppMounter::search_owned` flag any more, no legacy ingress/lifecycle

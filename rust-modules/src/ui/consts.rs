@@ -446,7 +446,7 @@ pub fn page_dir(sym: c_uint, wcode: c_uint) -> Option<c_int> {
 /// global key ladder must produce no global side effect*, and this is its guard.
 ///
 /// **Five sources in a lab build, four in every other, because the map has never been one:**
-/// 1. [`classify`] — every named [`Key`].
+/// 1. [`classify`] — each action key. The pointer-hide notification has no action.
 /// 2. **The Lab Diagnostics trigger** ([`nj_platform::labcfg::is_trigger_key`]) — a key this build really
 ///    does bind, read from `lab.json` rather than written here. `false` at COMPILE time in every
 ///    build without the `lab-diagnostics` feature, which is every build anyone can install. It has
@@ -476,18 +476,13 @@ pub fn page_dir(sym: c_uint, wcode: c_uint) -> Option<c_int> {
 /// Narrowing that means making this route-aware, i.e. a second copy of the ladder's own order — the
 /// exact duplication [`page_dir`] was written to end. A number key is also, unlike a
 /// colour button, a key this app really does bind, so calling it bound is honest.
-pub(crate) fn is_remote_bound(sym: c_uint, wcode: c_uint) -> bool {
-    !matches!(classify(sym, wcode), Key::Other | Key::PointerHidden)
+pub fn is_bound(sym: c_uint, wcode: c_uint) -> bool {
+    is_remote_bound(sym, wcode) || nj_platform::labcfg::is_trigger_key(sym, wcode)
 }
 
-pub fn is_bound(sym: c_uint, wcode: c_uint) -> bool {
-    is_remote_bound(sym, wcode)
-        // A LAB build binds one more key — the diagnostics trigger, which is configuration rather
-        // than a constant (`nj_platform::labcfg::config`). It has to be here or pressing it would also wake
-        // the player HUD and abort an armed click, which is precisely the effect this predicate
-        // exists to withhold from keys the app does not act on. Always `false` in every other
-        // build, at compile time.
-        || nj_platform::labcfg::is_trigger_key(sym, wcode)
+/// Binding lookup without the loop-owned lab shortcut.
+pub(crate) fn is_remote_bound(sym: c_uint, wcode: c_uint) -> bool {
+    !matches!(classify(sym, wcode), Key::Other | Key::PointerHidden)
         || page_dir(sym, wcode).is_some()
         || sym == SDLK_BACKSPACE
         || sym == SDLK_CLEAR

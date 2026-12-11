@@ -683,7 +683,7 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
                         }
                         if *edge == Edge::Down && !at_edge {
                             if *key != nj_machine::machine::Key::Other || consts::is_remote_bound(*sym, *wcode) {
-                                self.hud.note_fresh_press(ps, input.at.ms, crate::player::paused());
+                                self.hud.note_fresh_press(ps, input.at.ms, crate::player::TX.paused.load(std::sync::atomic::Ordering::Relaxed));
                             }
                             if matches!(classified, consts::Key::Up | consts::Key::Down
                                 | consts::Key::Left { alt: false } | consts::Key::Right { alt: false })
@@ -1054,6 +1054,7 @@ impl PlayerScreen {
             }
             Key::Stop | Key::Back => {
                 if edge == Edge::Down {
+                    self.back_motion = BackMotion::default();
                     Self::ask(fx, PlayerReq::Exit);
                 }
                 Handled::Yes
@@ -2391,7 +2392,7 @@ mod scrub_ownership_tests {
     /// below begins from.
     fn page_on_the_bar() -> PlayerScreen {
         let mut page = PlayerScreen::new(ENTRY);
-        page.hud.visible_at_press = true;
+        page.hud.until = 5_000;
         page.hud.nav.focus = 0;
         page
     }
@@ -2567,7 +2568,7 @@ mod scrub_ownership_tests {
                 assert_eq!(page.scrub.ns, DEFAULT_HOP);
                 key(&mut page, consts::WCODE_REWIND, Edge::Repeat, 1_150);
             } else {
-                page.hud.visible_at_press = true;
+                page.hud.until = 5_000;
                 key(&mut page, SDLK_RIGHT, Edge::Down, 1_100);
                 assert_eq!(page.scrub.ns, 2 * DEFAULT_HOP);
             }
