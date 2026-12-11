@@ -220,6 +220,11 @@ impl GridPart {
         self.pop = (Some((elem, index)), spring);
     }
 
+    pub(super) fn release_focus(&mut self) {
+        self.release();
+        self.pop = (None, Spring::at(1.0));
+    }
+
     fn release(&mut self) {
         if let Some((elem, index)) = self.pop.0 {
             self.let_gos.retain(|l| l.elem != elem);

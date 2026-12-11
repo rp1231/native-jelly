@@ -903,7 +903,11 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
             ScreenEvent::FocusMoved { from, to, by } => {
                 let grid_focus = Some(*to).filter(|key| key.entry == self.entry)
                     .and_then(|key| self.pair.detail.index_of(key.elem));
-                self.pair.detail.focus_row(grid_focus.map(|index| index / self.layout.cols()), matches!(by, By::Dir | By::Pointer));
+                let left_grid = to.entry == self.entry && grid_focus.is_none()
+                    && from.is_some_and(|key| key.entry == self.entry && self.pair.detail.index_of(key.elem).is_some());
+                self.pair.detail.focus_row(grid_focus.map(|index| index / self.layout.cols()),
+                    left_grid || matches!(by, By::Dir | By::Pointer));
+                if left_grid { self.pair.detail.release_focus(); }
                 // A key's move along a shelf brings it back to its focus; a hover does not.
                 if *by != By::Pointer {
                     for shelf in &mut self.shelves {
@@ -917,8 +921,7 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
                     // tile grows from rest over the frames after this, as a shelf's does. A
                     // restore or a reconcile is left to `GridPart::tick`, which adopts its cell
                     // at full scale so a page returning from a Detail push lands as it was left.
-                    if let Some(index) = Some(*to).filter(|key| key.entry == self.entry)
-                        .and_then(|key| self.pair.detail.index_of(key.elem)) {
+                    if let Some(index) = grid_focus {
                         self.pair.detail.pop_from_rest(index);
                     }
                 }
