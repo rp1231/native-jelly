@@ -36,6 +36,7 @@ pub(crate) const SIDECAR_MAX_BYTES: usize = 4 * 1024 * 1024;
 mod timeline;
 pub(crate) mod capabilities; // what this client plays: device decoders ∩ pipeline limits, beneath the DeviceProfile
 mod transcoder;
+pub(crate) use transcoder::query_box;
 
 // The server's self-description (version + Plex Pass tristate), refreshed by `install` on every
 // session path. pub(crate) because it is a DIAGNOSTICS surface with readers outside this layer

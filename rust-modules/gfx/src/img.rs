@@ -268,6 +268,47 @@ impl RgbSheet {
     }
 }
 
+/// How much larger than its box-filling size an image may be and still be kept as it came: a
+/// resample this close to 1:1 softens the picture for almost no memory.
+const SHRINK_SLACK: f64 = 1.05;
+
+/// The size a `w`x`h` image is kept at for a `box_w`x`box_h` request, or `None` to keep it as it
+/// came. The image keeps its proportions and is scaled down until it just FILLS the box (one side
+/// matches, the other overhangs; never cropped, never enlarged) — the shape a Plex transcode with
+/// `minSize=1` returned, and so the shape every draw of a requested box is written for.
+pub fn fill_size(w: u32, h: u32, box_w: u32, box_h: u32) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 || box_w == 0 || box_h == 0 {
+        return None;
+    }
+    let scale = (f64::from(box_w) / f64::from(w)).max(f64::from(box_h) / f64::from(h));
+    if scale * SHRINK_SLACK >= 1.0 {
+        return None;
+    }
+    let fit = |side: u32, floor: u32| ((f64::from(side) * scale).round() as u32).clamp(floor, side);
+    Some((fit(w, box_w), fit(h, box_h)))
+}
+
+/// **Decoded artwork, kept no larger than the box it was requested for** ([`fill_size`]).
+///
+/// A server is asked for each picture at the size it is drawn, and Plex's transcoder honoured
+/// that. A host that does not (the public image hosts behind AIOStreams send a "small" poster at
+/// 300x450 to 1000x1426 for a 250x375 card, and a backdrop at 1920x1080 for 1280x720) would
+/// otherwise put several times the bytes the texture pool was budgeted for into video memory.
+/// Runs on a poster worker, never on the frame thread.
+pub fn shrink_to_box(w: u32, h: u32, rgba: Vec<u8>, box_w: u32, box_h: u32) -> (u32, u32, Vec<u8>) {
+    let Some((tw, th)) = fill_size(w, h, box_w, box_h) else {
+        return (w, h, rgba);
+    };
+    if rgba.len() != w as usize * h as usize * 4 {
+        return (w, h, rgba);
+    }
+    let Some(image) = image::RgbaImage::from_raw(w, h, rgba) else {
+        unreachable!("the length was checked above");
+    };
+    let out = image::imageops::resize(&image, tw, th, image::imageops::FilterType::Triangle);
+    (tw, th, out.into_raw())
+}
+
 /// Worker-only one-off region decode with the same header and allocation limits.
 pub fn img_decode_region(
     data: &[u8],
@@ -305,5 +346,60 @@ mod preview_region_tests {
         assert!(RgbSheet::decode(&png, 1, 1).is_none());
         assert!(RgbSheet::decode(&png, 4096, 4096).is_none());
         assert!(RgbSheet::decode(b"broken", 2, 2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod shrink_tests {
+    use super::*;
+
+    fn solid(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        rgba.repeat((w * h) as usize)
+    }
+
+    /// AIOStreams' public image hosts ignore the requested size: a poster asked for at 250x375
+    /// arrives at 300x450 and used to go to video memory at that size, 1.44x its budget.
+    #[test]
+    fn a_larger_poster_shrinks_to_its_requested_box() {
+        let (w, h, px) = shrink_to_box(300, 450, solid(300, 450, [9, 9, 9, 255]), 250, 375);
+        assert_eq!((w, h), (250, 375));
+        assert_eq!(px.len(), 250 * 375 * 4);
+    }
+
+    /// The box is FILLED, never cropped: a side the box does not bind keeps its overhang, the way
+    /// a Plex transcode with `minSize=1` returned it, so draws that crop for themselves still can.
+    #[test]
+    fn an_image_of_another_shape_fills_the_box_and_keeps_its_overhang() {
+        assert_eq!(fill_size(1920, 800, 1280, 720), Some((1728, 720)), "2.4:1 backdrop");
+        assert_eq!(fill_size(1920, 1080, 1280, 720), Some((1280, 720)), "16:9 backdrop");
+        assert_eq!(fill_size(1000, 1426, 250, 375), Some((263, 375)), "a taller-than-2:3 poster");
+        assert_eq!(fill_size(600, 600, 600, 240), None, "a square logo already fills 600x240");
+        assert_eq!(fill_size(1200, 1200, 600, 240), Some((600, 600)), "and keeps its square shape");
+    }
+
+    #[test]
+    fn nothing_is_enlarged_and_a_near_miss_is_left_alone() {
+        assert_eq!(fill_size(200, 300, 250, 375), None, "smaller than the box");
+        assert_eq!(fill_size(250, 375, 250, 375), None, "exactly the box");
+        assert_eq!(fill_size(260, 390, 250, 375), None, "4% over: not worth the softening");
+        assert_eq!(fill_size(265, 398, 250, 375), Some((250, 375)), "6% over: shrunk");
+        assert_eq!(fill_size(0, 10, 250, 375), None);
+        assert_eq!(fill_size(300, 450, 0, 375), None, "no box, no shrink");
+        let (w, h, px) = shrink_to_box(200, 300, solid(200, 300, [1, 2, 3, 4]), 250, 375);
+        assert_eq!((w, h, px.len()), (200, 300, 200 * 300 * 4), "kept as it came");
+    }
+
+    /// A clearLogo is a transparent PNG: its clear surround must stay clear after the shrink.
+    #[test]
+    fn transparency_survives_the_shrink() {
+        let (w, h, px) = shrink_to_box(1200, 480, solid(1200, 480, [255, 255, 255, 0]), 600, 240);
+        assert_eq!((w, h), (600, 240));
+        assert!(px.chunks_exact(4).all(|p| p[3] == 0), "every pixel stays fully transparent");
+    }
+
+    #[test]
+    fn a_buffer_that_does_not_match_its_size_is_passed_back_untouched() {
+        let (w, h, px) = shrink_to_box(300, 450, vec![0; 16], 250, 375);
+        assert_eq!((w, h, px.len()), (300, 450, 16));
     }
 }
