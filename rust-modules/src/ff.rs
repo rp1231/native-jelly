@@ -4050,6 +4050,23 @@ fn dts_iec61937<'a>(core: &[u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
     Some(out)
 }
 
+/// Returns the native-audio identity (`Opus` or `Dts`) and channel count for the stall watchdog
+/// when `ff::demux` is genuinely feeding the codec natively (never when converting to AC-3 or
+/// wrapping in PCM/IEC-61937/E-AC-3/MAT carriers).
+fn native_audio_fed_for(
+    ffmpeg_codec_name: &str,
+    channels: u32,
+    converting: bool,
+    dts_iec: bool,
+    es_carrier: bool,
+    thd_carrier: bool,
+) -> Option<(crate::player::native_stall::Kind, u32)> {
+    if converting || dts_iec || es_carrier || thd_carrier || channels == 0 {
+        return None;
+    }
+    crate::player::native_stall::Kind::from_ffmpeg_name(ffmpeg_codec_name).map(|kind| (kind, channels))
+}
+
 #[cfg(test)]
 mod dts_core_tests {
     use super::{dts_core_channels, dts_core_packet};
@@ -9623,9 +9640,22 @@ pub(crate) fn demux(
                 let ts_adts_audio = aac_adts.is_none()
                     && ai >= 0
                     && (*stream_codecpar(*streams.add(ai as usize))).codec_id == AV_CODEC_ID_AAC;
-                let dts_audio = ai >= 0 && std::ffi::CStr::from_ptr(avcodec_get_name(
-                    (*stream_codecpar(*streams.add(ai as usize))).codec_id
-                )).to_bytes() == b"dts";
+                let audio_ffmpeg_name = if ai >= 0 {
+                    std::ffi::CStr::from_ptr(avcodec_get_name(
+                        (*stream_codecpar(*streams.add(ai as usize))).codec_id,
+                    ))
+                    .to_string_lossy()
+                    .into_owned()
+                } else {
+                    String::new()
+                };
+                let audio_stream_channels = if ai >= 0 {
+                    u32::try_from((*stream_codecpar(*streams.add(ai as usize))).ch_layout.nb_channels)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let dts_audio = audio_ffmpeg_name == "dts";
                 let dts_iec = dts_audio && dts_iec;
                 // The audio queue copies each burst before the next packet reuses this buffer.
                 let mut dts_burst_buf = Vec::new();
@@ -10188,6 +10218,10 @@ pub(crate) fn demux(
                         } else {
                             Some(raw) // AUDIO lane, verbatim
                         };
+                        let fed_channels = dts_core
+                            .as_deref()
+                            .and_then(dts_core_channels)
+                            .unwrap_or(audio_stream_channels);
                         let aus: Vec<(i64, &[u8])> = match single {
                             _ if es_carrier => carrier_au.into_iter().collect(),
                             _ if thd_carrier => mat_aus,
@@ -10200,6 +10234,16 @@ pub(crate) fn demux(
                                 // Before the push, so the feed thread that pops this AU sees it: the
                                 // audio lane feeds a late-starting track's first AU on this mark.
                                 SHARED.first_audio_pts.store(pts, Ordering::Release);
+                                if let Some((kind, ch)) = native_audio_fed_for(
+                                    &audio_ffmpeg_name,
+                                    fed_channels,
+                                    converter.is_some(),
+                                    dts_iec,
+                                    es_carrier,
+                                    thd_carrier,
+                                ) {
+                                    SHARED.publish_native_audio_fed(kind, ch);
+                                }
                             }
                             // The audio lane runs past its soft cap while the video lane is starved
                             // ([`AUDIO_AHEAD_HEADROOM`]); the gate is what makes that decision, here.
@@ -10605,6 +10649,21 @@ mod audio_codec_name_tests {
         assert!(audio_name_matches("ac3", "ac3"));
         assert!(!audio_name_matches("truehd", "dca"));
         assert!(!audio_name_matches("ac3", "eac3"));
+    }
+
+    #[test]
+    fn native_audio_fed_for_accepts_only_unconverted_opus_and_dts() {
+        use crate::player::native_stall::Kind;
+        assert_eq!(native_audio_fed_for("opus", 6, false, false, false, false), Some((Kind::Opus, 6)));
+        assert_eq!(native_audio_fed_for("opus", 2, false, false, false, false), Some((Kind::Opus, 2)));
+        assert_eq!(native_audio_fed_for("dts", 2, false, false, false, false), Some((Kind::Dts, 2)));
+        assert_eq!(native_audio_fed_for("dts", 6, false, false, false, false), Some((Kind::Dts, 6)));
+        assert_eq!(native_audio_fed_for("aac", 2, false, false, false, false), None);
+        assert_eq!(native_audio_fed_for("dts", 0, false, false, false, false), None);
+        assert_eq!(native_audio_fed_for("dts", 6, true, false, false, false), None, "converter active");
+        assert_eq!(native_audio_fed_for("dts", 6, false, true, false, false), None, "IEC61937 PCM");
+        assert_eq!(native_audio_fed_for("dts", 6, false, false, true, false), None, "ES carrier");
+        assert_eq!(native_audio_fed_for("opus", 6, false, false, false, true), None, "MAT carrier");
     }
 }
 #[cfg(test)]

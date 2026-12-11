@@ -637,21 +637,21 @@ fn recover_refused_audio(
     Some(offset_secs * 1_000_000_000)
 }
 
-/// The native surround Opus watchdog ([`super::native_stall`]): true on the one frame it fires.
+/// The native-audio watchdog ([`super::native_stall`]): true on the one frame it fires.
 /// The caller hands the audio to the recovery, whose named record is the learner.
-fn native_audio_stall_fired(ps: &crate::route::PlaybackSession, eng: &mut Engine, now: u32) -> bool {
+fn native_audio_stall_fired(_ps: &crate::route::PlaybackSession, eng: &mut Engine, now: u32) -> bool {
     use super::native_stall::{Probe, Step, NATIVE_AUDIO_STALL_MS};
     let queue = |q: &Option<Box<crate::aq::AuQueue>>| {
         q.as_ref().map_or(0, |q| crate::aq::aq_bytes(&**q as *const _ as *mut _) as i64)
     };
     let (qa, qv) = (queue(&eng.aq_audio), queue(&eng.aq_video));
-    let fed = crate::route::fed_audio(ps);
-    let channels = fed.as_ref().filter(|audio| audio.codec == "opus").map_or(0, |audio| audio.channels);
+    let fed = SHARED.native_audio_fed();
     let (fed_video, fed_audio) = super::engine::fed_totals();
     let probe = Probe {
         now,
-        channels,
+        fed,
         feed_open: TX.feed_allowed(),
+        seek_holding: eng.rebase_pending || TX.seek_to_ns.load(Relaxed) >= 0,
         load_returned: SHARED.native_load_returned(eng.native_epoch),
         frames: SHARED.frames.load(Relaxed),
         accepted: fed_video + fed_audio,
@@ -662,10 +662,13 @@ fn native_audio_stall_fired(ps: &crate::route::PlaybackSession, eng: &mut Engine
     match eng.native_stall.step(&probe) {
         Step::Quiet => false,
         Step::Armed => {
-            super::log(&format!(
-                "native audio: watching Opus with {channels} channels (audio queue {qa} B, video queue {qv} B); \
-                 fires if nothing is accepted for {NATIVE_AUDIO_STALL_MS} ms with no picture"
-            ));
+            if let Some((kind, channels)) = fed {
+                super::log(&format!(
+                    "native audio: watching {} with {channels} channels (audio queue {qa} B, video queue {qv} B); \
+                     fires if nothing is accepted for {NATIVE_AUDIO_STALL_MS} ms with no picture",
+                    kind.label()
+                ));
+            }
             false
         }
         Step::Fire { armed_ms, stalled_ms, accepted } => {
@@ -2325,6 +2328,19 @@ mod native_seek_pump_tests {
         super::super::engine::RELOAD_AT_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    struct StallWatchGuard;
+    impl StallWatchGuard {
+        fn new(kind: super::super::native_stall::Kind, channels: u32) -> Self {
+            SHARED.publish_native_audio_fed(kind, channels);
+            Self
+        }
+    }
+    impl Drop for StallWatchGuard {
+        fn drop(&mut self) {
+            SHARED.native_audio_fed.store(0, Release);
+        }
+    }
+
     /// A decoder that swallows a native surround Opus feed gives no picture and no error, so the
     /// viewer sat on "Buffering" for good. With no way to convert (this rig plans no route) the
     /// stall must still end on the read-out.
@@ -2333,6 +2349,7 @@ mod native_seek_pump_tests {
         let _serial = nj_base::testlock::serial();
         let mut rig = Rig::new(None);
         crate::route::feed_native_audio_for_test(&mut rig.ps, "opus", 6);
+        let _fed = StallWatchGuard::new(super::super::native_stall::Kind::Opus, 6);
         let epoch = rig.eng().native_epoch;
         assert!(SHARED.mark_native_load_returned(epoch).is_some(), "premise: the Load returned");
         let eng = rig.eng();
@@ -2347,6 +2364,53 @@ mod native_seek_pump_tests {
         rig.frame();
         rig.frame();
         assert_eq!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error);
+    }
+
+    #[test]
+    fn a_swallowed_dts_feed_fires_stall_and_ends_on_readout_under_force() {
+        let _serial = nj_base::testlock::serial();
+        for channels in [2u32, 6] {
+            let mut rig = Rig::new(None);
+            crate::route::force_direct_play_for_test(&mut rig.ps);
+            crate::route::feed_native_audio_for_test(&mut rig.ps, "dca", i64::from(channels));
+            let _fed = StallWatchGuard::new(super::super::native_stall::Kind::Dts, channels);
+            let epoch = rig.eng().native_epoch;
+            assert!(SHARED.mark_native_load_returned(epoch).is_some());
+            let eng = rig.eng();
+            eng.stage = Stage::Loading;
+            for (queue, es) in [(eng.aq_video.as_mut(), 1), (eng.aq_audio.as_mut(), 2)] {
+                let q = &mut **queue.expect("the Engine's queues") as *mut crate::aq::AuQueue;
+                assert_eq!(crate::aq::aq_push(q, [0u8; 64].as_ptr(), 64, 0, 1, es), 0);
+            }
+            rig.frame();
+            assert_ne!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error, "only armed");
+            rig.now += super::super::native_stall::NATIVE_AUDIO_STALL_MS + 100;
+            rig.frame();
+            rig.frame();
+            assert_eq!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error, "{channels} ch DTS");
+        }
+    }
+
+    #[test]
+    fn seek_holding_prevents_native_audio_stall_from_arming() {
+        let _serial = nj_base::testlock::serial();
+        let mut rig = Rig::new(None);
+        crate::route::feed_native_audio_for_test(&mut rig.ps, "dca", 6);
+        let _fed = StallWatchGuard::new(super::super::native_stall::Kind::Dts, 6);
+        let epoch = rig.eng().native_epoch;
+        assert!(SHARED.mark_native_load_returned(epoch).is_some());
+        let eng = rig.eng();
+        eng.stage = Stage::Loading;
+        eng.rebase_pending = true;
+        for (queue, es) in [(eng.aq_video.as_mut(), 1), (eng.aq_audio.as_mut(), 2)] {
+            let q = &mut **queue.expect("the Engine's queues") as *mut crate::aq::AuQueue;
+            assert_eq!(crate::aq::aq_push(q, [0u8; 64].as_ptr(), 64, 0, 1, es), 0);
+        }
+        rig.frame();
+        rig.now += super::super::native_stall::NATIVE_AUDIO_STALL_MS + 5_000;
+        rig.frame();
+        rig.frame();
+        assert_ne!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error);
     }
 
     #[test]
