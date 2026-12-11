@@ -105,6 +105,40 @@ film whose only IDR is frame 0 therefore sits on Buffering after every resume an
 Host-verified only. Not measured on a set: the C1 hang itself, that its splitter shows a picture
 from a CRA once the declaration is gone, the 4 s threshold, and the panel's switch to HDR10.
 
+**RPUs with no configuration record — ported from upstream PlxNative #1472, 2026-12-11 (#7).** A
+remux can drop the container's Dolby Vision record (the MP4 `dvcC`/`dvvC`, the Matroska
+`BlockAdditionMapping`) and keep the RPUs (`UNSPEC62`) in every access unit. Jellyfin's probe reads
+the record, so the item reports no Dolby Vision, the route declares no node, and the panel shows the
+base layer while every RPU is still fed. Here:
+
+- the resolve opens such a play (`plan.rpu_dv`, `route::RpuDv::Open`) with the profile's Dolby
+  Vision setting frozen; a file with a record closes it;
+- for an HEVC stream with no record, `ff::demux` reads its first eight packets (`ff::RpuOnlyScan`,
+  Length-prefixed or Annex-B) and publishes, once per open, what the first RPU says
+  (`Shared::note_rpu_dovi`): Profile 5 (`bl_compat` 0), or Profile 8 over a PQ (1) or HLG (4) base
+  layer. The transfer is the container's, or the first SPS's VUI where the container states none
+  (`ff::stream_transfer`, `ff::hevc_sps_transfer`). An RPU that maps an enhancement layer, an
+  enhancement-layer NAL, an RPU that does not parse, and a Profile 8 over any other transfer report
+  nothing (the last is logged as refused);
+- once this Engine's Load has returned, with no claim out, no unproven Original trial and no
+  preview, the pump (`pump::declare_rpu_dolby_vision`) asks `route::declare_rpu_dovi`, which makes
+  the decision the record would have frozen (`frozen_dv_decision` with the frozen setting and the
+  route's probed capability). Only a direct play declares; a report on a conversion leaves the play
+  open. Off and a set without confirmed support decline and close it. A declaration rewrites the
+  installed route, the file's own declaration and the stored Auto Original candidate, and the play
+  reloads once (`reload_at`, at the newest tap, else the in-place seek's target, else the playing
+  position) with the node. The reloaded Engine's landing guard arms as for any declared play, and a
+  later `withdraw_dv_presentation` closes the play, so it is not undone;
+- a source whose base layer is unusable forbids a video copy on every rebuild (`is_no_video_copy`
+  reads `src_dovi` as well as the route's contract), so an inferred Profile 5 is never offered for a
+  copy. The server has no record either, so its re-encode is of the base layer, undeclared.
+
+Host-verified only; **device behaviour is unverified on the TV.** Upstream measured a Profile 8
+over PQ with no record on an LG C1 (webOS 6.5.3): the reload declared `DolbyHdrInfo` P8/1 and the
+picture mode went to Dolby Vision. Not measured here, and not upstream: a Profile 5 or HLG Profile 8
+with no record. Nothing remembers the finding, so every play of such a file pays one extra Load,
+and the detail page's range still reads what the server reported.
+
 Profiles not supported here: **4** is dual-layer and deprecated (P&L §1.1 p. 6); **9** is
 single-layer **AVC**, which falls back without a node because profile/codec eligibility is
 part of the route policy; **20** is MV-HEVC and has no declaration path. The original dev panel

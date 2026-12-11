@@ -1007,6 +1007,9 @@ pub(crate) struct Plan {
     /// the video can hand it on (`PlaybackSession::src_dovi`).
     pub src_dovi: crate::metadata::Dovi,
     pub src_dv_decision: crate::metadata::DvDecision,
+    /// [`super::decision::RpuDv`], frozen here: open, with the Dolby Vision setting, for a file the
+    /// server reported no record for; closed otherwise.
+    pub(super) rpu_dv: super::decision::RpuDv,
     /// Does the direct-played audio track carry Dolby Atmos, for the Load payload's
     /// `contents.immersive` node. Set on the DIRECT-PLAY branch only, for the same reason `dovi`
     /// is: it describes the FILE's own elementary stream.
@@ -1310,6 +1313,13 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
     plan.contract.no_video_copy = no_video_copy;
     plan.src_dovi = dovi;
     plan.src_dv_decision = dv_decision;
+    // A remux can drop the container's record and keep the RPUs: the demuxer looks for them, and
+    // the route may declare them later in the play under the setting read now (`declare_rpu_dovi`).
+    plan.rpu_dv = if dovi.present {
+        super::decision::RpuDv::Closed
+    } else {
+        super::decision::RpuDv::Open { mode: env.dolby_vision_mode }
+    };
     plan.src_fps = plan.playing.as_ref().map_or(0.0, |p| p.video_fps);
     plan.src_measure = (env.src_kbps, src_w, src_h);
     plan.transport_kbps = plan
