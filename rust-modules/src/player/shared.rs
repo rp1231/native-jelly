@@ -9,7 +9,7 @@ use crate::metadata::track_names::TrackNames;
 use nj_net::stream::HttpStream;
 use std::ffi::CString;
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering,
+    AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering,
 };
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -549,6 +549,10 @@ pub(crate) struct Shared {
     /// What the demuxer read of a VP9 stream's colour (PQ tag, mastering display, light level). Set
     /// only for VP9, cleared per session; `pump` writes it into `source_info` before ACB is sent it.
     pub container_hdr: Mutex<Option<super::vp9_hdr::ContainerHdr>>,
+    /// The Dolby Vision the demuxer found in the video's RPUs with no configuration record in the
+    /// container (`ff::RpuOnlyScan`): `profile << 8 | bl_compat`, 0 = none (a reported profile is
+    /// never 0). Read through [`Shared::rpu_dovi`]; cleared per session like `container_hdr`.
+    rpu_dovi: AtomicU16,
 
     // main/pump (M) -> library callback thread (K)
     pub pts_shift: AtomicI64, // g_pts_shift
@@ -977,6 +981,7 @@ impl Shared {
             media_id: Mutex::new(None),
             source_info: Mutex::new(None),
             container_hdr: Mutex::new(None),
+            rpu_dovi: AtomicU16::new(0),
             pts_shift: AtomicI64::new(0),
             disp_base: AtomicI64::new(0),
             offset_rebase: AtomicBool::new(false),
@@ -1031,6 +1036,19 @@ impl Shared {
             pipeline_eos: AtomicBool::new(false),
             hs_ptr: AtomicPtr::new(std::ptr::null_mut()),
         }
+    }
+
+    /// Publish the Dolby Vision the demuxer found in the video's RPUs although the container has no
+    /// configuration record (`ff::RpuOnlyScan`).
+    pub(crate) fn note_rpu_dovi(&self, dovi: crate::ff::RpuDovi) {
+        self.rpu_dovi.store(u16::from_be_bytes([dovi.profile, dovi.bl_compat]), Ordering::Relaxed);
+    }
+
+    /// What [`Self::note_rpu_dovi`] published this session, if anything. The pump hands it to
+    /// `route::declare_rpu_dovi`.
+    pub(crate) fn rpu_dovi(&self) -> Option<crate::ff::RpuDovi> {
+        let [profile, bl_compat] = self.rpu_dovi.load(Ordering::Relaxed).to_be_bytes();
+        (profile != 0).then_some(crate::ff::RpuDovi { profile, bl_compat })
     }
 
     /// Enter the only state in which a Starfish `Load` may publish callbacks.
@@ -1660,6 +1678,7 @@ impl Shared {
         *self.media_id.lock().unwrap() = None;
         *self.source_info.lock().unwrap() = None;
         *self.container_hdr.lock().unwrap() = None;
+        self.rpu_dovi.store(0, Ordering::Relaxed);
         self.pts_shift.store(0, Ordering::Relaxed);
         self.disp_base.store(0, Ordering::Relaxed);
         self.offset_rebase.store(false, Ordering::Relaxed);

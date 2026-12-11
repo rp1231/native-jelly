@@ -774,3 +774,118 @@ fn frozen_dv_decision_gates_presentation_without_altering_probed_capability() {
     assert_eq!(off_p8.capability, DvCapability::Supported);
     assert_eq!(off_p8.presentation, DvPresentation::NotDv);
 }
+
+// -- declaring the Dolby Vision a stream's RPUs carry with no configuration record (#7) ----------
+//
+// A remux that dropped the record but kept the RPUs reaches the route as a plain HEVC direct play.
+// When the demuxer finds the RPUs, the route declares them for the rest of the play, exactly as if
+// the server had reported the record, and only where that record would have been declared.
+
+const RPU_P81: crate::ff::RpuDovi = crate::ff::RpuDovi { profile: 8, bl_compat: 1 };
+
+/// A direct play of an HEVC stream the server reported no Dolby Vision for, on a set that `probed`,
+/// opened to the RPUs' declaration with `mode` frozen as the resolve does.
+fn undeclared_route(
+    probed: nj_platform::devcaps::dv::DvCapability,
+    mode: crate::catalog::session::DolbyVisionMode,
+) -> crate::route::PlaybackSession {
+    use crate::metadata::Dovi;
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    assert!(crate::route::set_stream_declaration_for_test(&mut ps, "hevc", "eac3", 23.976, Dovi::NONE, false, probed));
+    crate::route::set_source_declaration_for_test(
+        &mut ps,
+        Dovi::NONE,
+        super::frozen_dv_decision(mode, probed, Dovi::NONE, "hevc"),
+    );
+    crate::route::open_rpu_dovi_for_test(&mut ps, mode);
+    ps
+}
+
+#[test]
+fn rpu_dovi_declares_a_profile_81_the_server_did_not_report() {
+    use crate::catalog::session::DolbyVisionMode;
+    use crate::metadata::DvPresentation;
+    use nj_platform::devcaps::dv::DvCapability;
+    let mut ps = undeclared_route(DvCapability::Supported, DolbyVisionMode::Auto);
+    assert_eq!(crate::route::stream_dv_presentation(&ps), DvPresentation::NotDv, "the premise: nothing declared");
+    assert!(crate::route::declare_rpu_dovi(&mut ps, RPU_P81));
+    let node = crate::route::stream_dv_presentation(&ps).declared().expect("the node is declared");
+    assert_eq!((node.profile_id, node.track_type), (8, "single"));
+    assert_eq!(crate::route::stream_dv_decision(&ps).capability, DvCapability::Supported);
+    // The file's own declaration follows, so a rebuild that copies the video keeps the node.
+    let (src_dovi, src) = crate::route::source_dv_for_test(&ps);
+    assert_eq!((src_dovi.profile, src_dovi.bl_compat), (8, 1));
+    assert!(src.presentation.declared().is_some(), "{src:?}");
+    // Every later Load repeats the demuxer's report: it is declared once.
+    assert!(!crate::route::rpu_dovi_open(&ps));
+    assert!(!crate::route::declare_rpu_dovi(&mut ps, RPU_P81));
+    // And a withdrawal (#1166) is not undone by the next report.
+    assert!(crate::route::withdraw_dv_presentation(&mut ps, "test"));
+    assert!(!crate::route::declare_rpu_dovi(&mut ps, RPU_P81));
+    assert_eq!(crate::route::stream_dv_presentation(&ps), DvPresentation::NotDv);
+}
+
+#[test]
+fn rpu_dovi_declares_only_what_the_record_would_have_declared() {
+    use crate::catalog::session::DolbyVisionMode;
+    use crate::metadata::Dovi;
+    use nj_platform::devcaps::dv::DvCapability;
+    // Dolby Vision Off frozen at the resolve and a set without confirmed support plan the base layer
+    // for the record too: nothing changes, and the play closes.
+    for (probed, mode) in [
+        (DvCapability::Supported, DolbyVisionMode::Off),
+        (DvCapability::Unsupported, DolbyVisionMode::Auto),
+        (DvCapability::Unknown, DolbyVisionMode::Auto),
+    ] {
+        let mut ps = undeclared_route(probed, mode);
+        let before = crate::route::stream_dv_decision(&ps);
+        assert!(!crate::route::declare_rpu_dovi(&mut ps, RPU_P81), "{probed:?} {mode:?}");
+        assert_eq!(crate::route::stream_dv_decision(&ps), before);
+        assert!(!crate::route::source_dv_for_test(&ps).0.present, "the source keeps no record either");
+        assert!(!crate::route::rpu_dovi_open(&ps), "a decline closes the play: {probed:?} {mode:?}");
+    }
+    // A play the resolve never opened (the file has a record, or a declared URL) is left as it is.
+    let p8 = Dovi { present: true, profile: 8, bl_compat: 1, ..Dovi::NONE };
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    assert!(crate::route::set_stream_declaration_for_test(&mut ps, "hevc", "eac3", 23.976, p8, false, DvCapability::Supported));
+    let before = crate::route::stream_dv_decision(&ps);
+    assert!(!crate::route::declare_rpu_dovi(&mut ps, RPU_P81));
+    assert_eq!(crate::route::stream_dv_decision(&ps), before);
+    // A Profile 5 found in the RPUs is declared as one: undeclared it shows wrong colours.
+    let mut ps = undeclared_route(DvCapability::Supported, DolbyVisionMode::Auto);
+    let p5 = crate::ff::RpuDovi { profile: 5, bl_compat: 0 };
+    assert!(!super::super::decision::is_no_video_copy(&ps), "the premise: a plain direct play allows a copy");
+    assert!(crate::route::declare_rpu_dovi(&mut ps, p5));
+    assert_eq!(crate::route::stream_dv_presentation(&ps).declared().map(|n| n.profile_id), Some(5));
+    // A later conversion must not copy a base layer it cannot declare, as for a Profile 5 with a record.
+    assert!(super::super::decision::is_no_video_copy(&ps));
+}
+
+#[test]
+fn rpu_dovi_is_not_declared_on_a_server_conversion() {
+    // A conversion's stream begins at its offset and every rebuild re-derives its declaration from
+    // the copy, so only a direct play declares. The play stays open: a return to direct play declares.
+    use crate::catalog::session::DolbyVisionMode;
+    use nj_platform::devcaps::dv::DvCapability;
+    let mut ps = undeclared_route(DvCapability::Supported, DolbyVisionMode::Auto);
+    crate::route::install_transcode_for_test(&mut ps, true, false);
+    let before = crate::route::stream_dv_decision(&ps);
+    assert!(!crate::route::declare_rpu_dovi(&mut ps, RPU_P81));
+    assert_eq!(crate::route::stream_dv_decision(&ps), before);
+    assert!(!crate::route::source_dv_for_test(&ps).0.present);
+    assert!(crate::route::rpu_dovi_open(&ps));
+}
+
+#[test]
+fn rpu_dovi_follows_into_the_stored_original_candidate() {
+    use crate::catalog::session::DolbyVisionMode;
+    use crate::metadata::Dovi;
+    use nj_platform::devcaps::dv::DvCapability;
+    let mut ps = undeclared_route(DvCapability::Supported, DolbyVisionMode::Auto);
+    let plain = super::frozen_dv_decision(DolbyVisionMode::Auto, DvCapability::Supported, Dovi::NONE, "hevc");
+    crate::route::set_auto_original_dv_for_test(&mut ps, Dovi::NONE, plain);
+    assert!(crate::route::declare_rpu_dovi(&mut ps, RPU_P81));
+    let (dovi, decision) = crate::route::auto_original_dv_for_test(&ps).expect("the candidate is kept");
+    assert_eq!((dovi.profile, dovi.bl_compat), (8, 1));
+    assert!(decision.presentation.declared().is_some(), "the way back to Original declares the node: {decision:?}");
+}

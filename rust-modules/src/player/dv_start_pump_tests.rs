@@ -176,3 +176,123 @@ fn a_withdrawal_deferred_by_a_claim_reloads_once_at_the_tap_taken_during_it() {
     assert_eq!(reloads(), vec![TAP_NS], "exactly one reload, at the tap taken during the claim");
     assert!(!is_declared(&rig));
 }
+
+// -- Dolby Vision the container does not declare (#7) ---------------------------------------------
+//
+// A remux that dropped the configuration record but kept the RPUs plays as a plain HEVC direct play
+// until the demuxer reports the RPUs (`Shared::rpu_dovi`): then the route declares them and the play
+// reloads once with the node, after the Load has returned.
+
+const RPU_P81: crate::ff::RpuDovi = crate::ff::RpuDovi { profile: 8, bl_compat: 1 };
+
+/// A direct play of an HEVC stream the server reported no Dolby Vision for, on a set that `probed`,
+/// with `mode` frozen at the resolve. Its Load has not returned yet.
+fn undeclared_with(probed: DvCapability, mode: crate::catalog::session::DolbyVisionMode) -> Rig {
+    let mut rig = Rig::new(None);
+    assert!(crate::route::set_stream_declaration_for_test(&mut rig.ps, "hevc", "eac3", 23.976, Dovi::NONE, false, probed));
+    crate::route::open_rpu_dovi_for_test(&mut rig.ps, mode);
+    arm_guard(&mut rig, None);
+    rig
+}
+
+/// [`undeclared_with`] the Auto setting, its Load returned.
+fn undeclared(probed: DvCapability) -> Rig {
+    let mut rig = undeclared_with(probed, crate::catalog::session::DolbyVisionMode::Auto);
+    load_returned(&mut rig);
+    rig
+}
+
+fn load_returned(rig: &mut Rig) {
+    let epoch = rig.eng().native_epoch;
+    assert!(SHARED.mark_native_load_returned(epoch).is_some());
+}
+
+#[test]
+fn rpus_with_no_configuration_record_reload_once_with_dolby_vision() {
+    let _serial = nj_base::testlock::serial();
+    let mut rig = undeclared(DvCapability::Supported);
+    assert_eq!(rig.eng().dv_start.mode(), Mode::Inert, "the premise: nothing declared, nothing guarded");
+    frames(&mut rig, 3);
+    assert!(reloads().is_empty());
+    SHARED.note_rpu_dovi(RPU_P81);
+    frames(&mut rig, 6);
+    assert_eq!(reloads(), vec![60_000_000_000], "one reload, where the Engine was playing");
+    assert!(is_declared(&rig));
+    // The reload's Engine is built from the declared route, so the landing guard covers it.
+    arm_guard(&mut rig, None);
+    assert_eq!(rig.eng().dv_start.mode(), Mode::Act);
+    // The next Load reports the RPUs again: the route declares once.
+    SHARED.note_rpu_dovi(RPU_P81);
+    frames(&mut rig, 6);
+    assert_eq!(reloads().len(), 1);
+}
+
+#[test]
+fn rpus_wait_for_the_load_to_return() {
+    let _serial = nj_base::testlock::serial();
+    let mut rig = undeclared_with(DvCapability::Supported, crate::catalog::session::DolbyVisionMode::Auto);
+    SHARED.note_rpu_dovi(RPU_P81);
+    frames(&mut rig, 6);
+    assert!(reloads().is_empty(), "no teardown while the Load is in flight");
+    assert!(!is_declared(&rig));
+    load_returned(&mut rig);
+    frames(&mut rig, 6);
+    assert_eq!(reloads().len(), 1, "the Load returned: one reload");
+    assert!(is_declared(&rig));
+}
+
+#[test]
+fn rpus_wait_for_a_claim_and_reload_at_the_tap_taken_during_it() {
+    let _serial = nj_base::testlock::serial();
+    let mut rig = undeclared(DvCapability::Supported);
+    crate::route::force_applying_for_test(7);
+    SHARED.note_rpu_dovi(RPU_P81);
+    frames(&mut rig, 4);
+    crate::player::request_seek(TAP_NS);
+    frames(&mut rig, 4);
+    assert!(reloads().is_empty(), "a claim owns the route's reload");
+    assert!(!is_declared(&rig));
+    crate::route::reset_player_control_for_test(crate::route::idle_session_for_test());
+    frames(&mut rig, 6);
+    assert_eq!(reloads(), vec![TAP_NS], "exactly one reload, at the tap");
+    assert!(is_declared(&rig));
+}
+
+#[test]
+fn rpus_on_a_server_conversion_do_not_reload() {
+    // A conversion's stream begins at its offset: a reload's seek there would land past the picture.
+    let _serial = nj_base::testlock::serial();
+    let mut rig = undeclared(DvCapability::Supported);
+    crate::route::install_transcode_for_test(&mut rig.ps, true, false);
+    SHARED.note_rpu_dovi(RPU_P81);
+    frames(&mut rig, 6);
+    assert!(reloads().is_empty());
+    assert!(!is_declared(&rig));
+}
+
+#[test]
+fn rpus_with_dolby_vision_off_or_without_confirmed_support_change_nothing() {
+    let _serial = nj_base::testlock::serial();
+    use crate::catalog::session::DolbyVisionMode;
+    for (probed, mode) in [(DvCapability::Unknown, DolbyVisionMode::Auto), (DvCapability::Supported, DolbyVisionMode::Off)] {
+        let mut rig = undeclared_with(probed, mode);
+        load_returned(&mut rig);
+        SHARED.note_rpu_dovi(RPU_P81);
+        frames(&mut rig, 6);
+        assert!(reloads().is_empty());
+        assert!(!is_declared(&rig));
+        assert!(!crate::route::rpu_dovi_open(&rig.ps), "the decline closes the play");
+    }
+}
+
+#[test]
+fn rpus_after_a_landed_seek_reload_where_the_engine_is_playing() {
+    // `seek_target_ns` keeps a landed seek's target until the session resets: it is not where to go.
+    let _serial = nj_base::testlock::serial();
+    let mut rig = undeclared(DvCapability::Supported);
+    SHARED.seek_target_ns.store(TARGET_NS, Relaxed);
+    assert!(!rig.eng().rebase_pending, "the premise: no seek is landing");
+    SHARED.note_rpu_dovi(RPU_P81);
+    frames(&mut rig, 6);
+    assert_eq!(reloads(), vec![60_000_000_000]);
+}

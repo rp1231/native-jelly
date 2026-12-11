@@ -812,16 +812,53 @@ fn withdraw_dolby_vision(
         eng.dv_start.stand_down();
         return None;
     }
+    let target = take_tap_target()
+        .unwrap_or_else(|| {
+            let in_place = SHARED.seek_target_ns.load(Relaxed);
+            if w.in_place && in_place >= 0 { in_place } else { w.armed_target.unwrap_or(w.kf_pts) }
+        })
+        .max(0);
+    super::log(&w.line(target));
+    Some(target)
+}
+
+/// The newest coalesced tap, taken and committed as the seek stuck-watchdog adopts it
+/// (`commit_user_seek` included): where a reload that replaces the Engine goes when one is pending.
+fn take_tap_target() -> Option<i64> {
     let tap = TX.seek_to_ns.swap(-1, Relaxed);
-    let target = if tap >= 0 {
+    (tap >= 0).then(|| {
         crate::route::commit_user_seek();
         tap
-    } else {
-        let in_place = SHARED.seek_target_ns.load(Relaxed);
-        if w.in_place && in_place >= 0 { in_place } else { w.armed_target.unwrap_or(w.kf_pts) }
+    })
+}
+
+/// Dolby Vision the server did not report (issue #7): the demuxer found RPUs in a stream whose
+/// container has no configuration record (`ff::RpuOnlyScan`, `Shared::rpu_dovi`), so the Load
+/// declared no node and the panel shows the base layer. Once this Engine's Load has returned (a
+/// teardown never waits on one in flight), with no claim out (it owns the route's reload), no
+/// Original trial still unproven and no trailer preview, the route may declare them
+/// (`route::declare_rpu_dovi`, at most once a play, so this cannot loop). Answers where the reload
+/// goes: the newest tap, else the target of an in-place seek still landing, else where the Engine
+/// is playing.
+fn declare_rpu_dolby_vision(ps: &mut crate::route::PlaybackSession, eng: &Engine) -> Option<i64> {
+    let rpu = SHARED.rpu_dovi()?;
+    if !crate::route::rpu_dovi_open(ps)
+        || !SHARED.native_load_returned(eng.native_epoch)
+        || crate::route::claim_in_flight()
+        || crate::route::original_recovery_pending()
+        || crate::route::preview_request(ps)
+        || !crate::route::declare_rpu_dovi(ps, rpu)
+    {
+        return None;
     }
-    .max(0);
-    super::log(&w.line(target));
+    let target = take_tap_target()
+        .unwrap_or_else(|| {
+            // `seek_target_ns` outlives its landing: it names where to go only while one is pending.
+            let in_place = SHARED.seek_target_ns.load(Relaxed);
+            if eng.rebase_pending && in_place >= 0 { in_place } else { SHARED.playpos_ns.load(Relaxed) }
+        })
+        .max(0);
+    super::log(&format!("dv: reload at {:.3}s with DolbyHdrInfo", target as f64 / 1e9));
     Some(target)
 }
 
@@ -1127,6 +1164,12 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
         eng.release_after_error = true;
         set_state(PlaybackState::Error);
         return;
+    }
+    // ---------- Dolby Vision found in the RPUs of a stream with no record (#7): declared once,
+    // with one reload that carries the node.
+    if let Some(target) = declare_rpu_dolby_vision(ps, eng) {
+        settle_reload(super::engine::reload_at(ps, pa, target), "Dolby Vision found in the RPUs");
+        return; // REPLACES the engine — eng dangles
     }
     // ---------- the Dolby Vision landing guard (upstream #1166): a declared landing the firmware's
     // splitter would skip (the keyframe was held back at the landing) or that no position update

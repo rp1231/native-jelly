@@ -3623,6 +3623,283 @@ fn rewrite_dv_rpu_p7_to_p81(nal: &[u8]) -> Option<Vec<u8>> {
     rpu.write_hevc_unspec62_nalu().ok()
 }
 
+/// The Dolby Vision a video stream carries in its own bitstream when its container has no
+/// configuration record (a remux that dropped it): the profile the stream's RPUs describe and the
+/// base layer's compatibility id, inferred from the stream's transfer. The demuxer reports it once
+/// per open ([`RpuOnlyScan`], published through `Shared::note_rpu_dovi`); the route decides whether
+/// to declare it (`route::declare_rpu_dovi`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RpuDovi {
+    /// 5 or 8.
+    pub(crate) profile: u8,
+    /// 0 for Profile 5, 1 for a PQ (HDR10) base layer, 4 for an HLG one.
+    pub(crate) bl_compat: u8,
+}
+
+/// How many video packets [`RpuOnlyScan`] reads before it gives up. A Dolby Vision stream carries an
+/// RPU in every access unit, so the first packet settles it; the spare ones cover a stream that
+/// starts on a packet without one.
+const RPU_SCAN_PACKETS: u8 = 8;
+
+/// The search for Dolby Vision in an HEVC stream whose container has no configuration record: a
+/// remux that dropped the `dvcC`/`dvvC` record (or the Matroska `BlockAdditionMapping`) but kept
+/// the RPUs (`UNSPEC62`) in the bitstream. Jellyfin then reports no Dolby Vision, the route
+/// declares none and the panel shows the base layer, while every RPU is still fed. The scan reads
+/// the first [`RPU_SCAN_PACKETS`] packets and reports, once, what the RPUs say the stream is
+/// ([`RpuDovi`]), which the player may declare and reload with.
+///
+/// Only what the Load can declare as a single layer is reported: a Profile 5 (`bl_compat` 0) and a
+/// Profile 8 over a PQ or HLG base layer (`bl_compat` 1 or 4, from the stream's transfer, since
+/// there is no record to read it from: [`stream_transfer`]). A packet with an enhancement-layer
+/// NAL, an RPU that maps an enhancement layer (a Profile 7, whose conversion keys on the record this
+/// stream lacks) or does not parse, and a Profile 8 over any other transfer end the scan with nothing
+/// reported but the refusal, for the log ([`RpuFinding::Refused`]).
+#[derive(Debug)]
+pub(crate) struct RpuOnlyScan {
+    packets_left: u8,
+    /// The stream's transfer (raw `AVCOL_TRC_*`, the same numbers as the VUI's
+    /// `transfer_characteristics`).
+    trc: c_int,
+}
+
+/// What [`RpuOnlyScan::packet`] found in the RPUs, once per scan.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RpuFinding {
+    /// Dolby Vision the Load can declare.
+    Found(RpuDovi),
+    /// A Profile 8 over a transfer that is neither PQ nor HLG (raw `AVCOL_TRC_*`).
+    Refused { profile: u8, trc: c_int },
+}
+
+impl RpuOnlyScan {
+    /// A scan of an HEVC stream with no configuration record and transfer `trc`.
+    pub(crate) fn new(trc: c_int) -> Self {
+        Self { packets_left: RPU_SCAN_PACKETS, trc }
+    }
+
+    /// No scan: a stream that is not HEVC, or whose container has a record.
+    pub(crate) const NONE: Self = Self { packets_left: 0, trc: 0 };
+
+    /// Look at one demuxed packet, framed as `framing`. `Some` at most once per scan.
+    pub(crate) fn packet(&mut self, au: &[u8], framing: NalFraming) -> Option<RpuFinding> {
+        if self.packets_left == 0 {
+            return None;
+        }
+        self.packets_left -= 1;
+        let mut rpu = None;
+        for nal in nal_units(au, framing) {
+            if is_dv_enhancement_layer(nal) {
+                self.packets_left = 0;
+                return None;
+            }
+            if rpu.is_none() && ((nal[0] >> 1) & 0x3f) == HEVC_NAL_DV_RPU {
+                rpu = Some(nal);
+            }
+        }
+        let nal = rpu?;
+        self.packets_left = 0;
+        let rpu = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(nal).ok()?;
+        if rpu.el_type.is_some() {
+            return None;
+        }
+        use crate::player::vp9_hdr::{TRC_HLG, TRC_PQ};
+        let bl_compat = match (rpu.dovi_profile, self.trc) {
+            (5, _) => 0,
+            (8, TRC_PQ) => 1,
+            (8, TRC_HLG) => 4,
+            (profile, trc) => return Some(RpuFinding::Refused { profile, trc }),
+        };
+        Some(RpuFinding::Found(RpuDovi { profile: rpu.dovi_profile, bl_compat }))
+    }
+}
+
+/// The stream's transfer (raw `AVCOL_TRC_*`): the container's, or, where the container states none
+/// (a Matroska remux with no `Colour` element reports 2), the first SPS's VUI in `param_sets`
+/// (Annex-B, as [`parse_extradata`] builds them). The second value says the SPS gave it.
+pub(crate) fn stream_transfer(container: c_int, param_sets: &[u8]) -> (c_int, bool) {
+    use crate::player::vp9_hdr::{TRC_RESERVED0, TRC_UNSPECIFIED};
+    if !matches!(container, TRC_RESERVED0 | TRC_UNSPECIFIED) {
+        return (container, false);
+    }
+    nal_units(param_sets, NalFraming::AnnexB)
+        .find_map(hevc_sps_transfer)
+        .map_or((container, false), |t| (t, true))
+}
+
+/// An MSB-first reader over an RBSP (emulation-prevention bytes already removed).
+struct RbspBits<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl RbspBits<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let v = (self.b.get(self.pos / 8)? >> (7 - self.pos % 8)) & 1;
+        self.pos += 1;
+        Some(u32::from(v))
+    }
+
+    fn u(&mut self, n: u32) -> Option<u32> {
+        (0..n).try_fold(0u32, |v, _| Some(v << 1 | self.bit()?))
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        self.pos += n;
+        (self.pos <= self.b.len() * 8).then_some(())
+    }
+
+    /// An Exp-Golomb `ue(v)`; an `se(v)` has the same length, so a skip reads it with this too.
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1u32 << zeros) - 1 + self.u(zeros)?)
+    }
+}
+
+/// The VUI `transfer_characteristics` of an HEVC SPS NAL (header included), or `None` for any other
+/// NAL, an SPS with no colour description, or one that does not parse. Reads ITU-T H.265 7.3.2.2
+/// up to the VUI's `video_signal_type` (E.2.1): everything ahead of it, the short-term reference
+/// picture sets included, has to be walked because none of it has a fixed width.
+fn hevc_sps_transfer(nal: &[u8]) -> Option<c_int> {
+    if nal.len() < 3 || (nal[0] >> 1) & 0x3f != 33 {
+        return None;
+    }
+    let rbsp = sei_rbsp(&nal[2..]);
+    let r = &mut RbspBits { b: &rbsp, pos: 0 };
+    r.skip(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = r.u(3)? as usize;
+    r.skip(1)?; // sps_temporal_id_nesting_flag
+    // profile_tier_level(1, max_sub_layers_minus1): the general part is 96 bits.
+    r.skip(96)?;
+    let mut sub = [(false, false); 7];
+    for s in sub.iter_mut().take(max_sub_layers_minus1) {
+        *s = (r.bit()? == 1, r.bit()? == 1);
+    }
+    if max_sub_layers_minus1 > 0 {
+        r.skip(2 * (8 - max_sub_layers_minus1))?;
+    }
+    for &(profile, level) in sub.iter().take(max_sub_layers_minus1) {
+        r.skip(if profile { 88 } else { 0 } + if level { 8 } else { 0 })?;
+    }
+    r.ue()?; // sps_seq_parameter_set_id
+    if r.ue()? == 3 {
+        r.skip(1)?; // separate_colour_plane_flag
+    }
+    r.ue()?; // pic_width_in_luma_samples
+    r.ue()?; // pic_height_in_luma_samples
+    if r.bit()? == 1 {
+        for _ in 0..4 {
+            r.ue()?; // conf_win offsets
+        }
+    }
+    r.ue()?; // bit_depth_luma_minus8
+    r.ue()?; // bit_depth_chroma_minus8
+    let log2_max_poc_lsb_minus4 = r.ue()?;
+    if log2_max_poc_lsb_minus4 > 12 {
+        return None; // H.265 limits it to 0..=12
+    }
+    let log2_max_poc_lsb = log2_max_poc_lsb_minus4 + 4;
+    let ordering_all = r.bit()? == 1;
+    let first = if ordering_all { 0 } else { max_sub_layers_minus1 };
+    for _ in first..=max_sub_layers_minus1 {
+        r.ue()?;
+        r.ue()?;
+        r.ue()?;
+    }
+    for _ in 0..6 {
+        r.ue()?; // log2_min_luma_coding_block_size_minus3 .. max_transform_hierarchy_depth_intra
+    }
+    if r.bit()? == 1 && r.bit()? == 1 {
+        // scaling_list_data() (7.3.4)
+        for size_id in 0..4u32 {
+            let step = if size_id == 3 { 3 } else { 1 };
+            for _ in (0..6).step_by(step) {
+                if r.bit()? == 0 {
+                    r.ue()?; // scaling_list_pred_matrix_id_delta
+                } else {
+                    let coefs = 64.min(1u32 << (4 + (size_id << 1)));
+                    if size_id > 1 {
+                        r.ue()?; // scaling_list_dc_coef_minus8 (se(v), same length)
+                    }
+                    for _ in 0..coefs {
+                        r.ue()?; // scaling_list_delta_coef (se(v))
+                    }
+                }
+            }
+        }
+    }
+    r.skip(2)?; // amp_enabled_flag, sample_adaptive_offset_enabled_flag
+    if r.bit()? == 1 {
+        r.skip(8)?; // pcm sample bit depths
+        r.ue()?;
+        r.ue()?;
+        r.skip(1)?;
+    }
+    let num_st_rps = r.ue()? as usize;
+    if num_st_rps > 64 {
+        return None;
+    }
+    // st_ref_pic_set(i) (7.3.7): NumDeltaPocs of each set, which a predicted set reads back.
+    let mut num_delta_pocs = [0u32; 64];
+    for i in 0..num_st_rps {
+        let predicted = i != 0 && r.bit()? == 1;
+        num_delta_pocs[i] = if predicted {
+            r.skip(1)?; // delta_rps_sign
+            r.ue()?; // abs_delta_rps_minus1
+            let mut n = 0;
+            for _ in 0..=num_delta_pocs[i - 1] {
+                let used = r.bit()? == 1;
+                if used || r.bit()? == 1 {
+                    n += 1;
+                }
+            }
+            n
+        } else {
+            let neg = r.ue()?;
+            let pos = r.ue()?;
+            if neg > 16 || pos > 16 {
+                return None;
+            }
+            for _ in 0..neg + pos {
+                r.ue()?;
+                r.skip(1)?;
+            }
+            neg + pos
+        };
+    }
+    if r.bit()? == 1 {
+        let n = r.ue()?;
+        if n > 32 {
+            return None;
+        }
+        r.skip(n as usize * (log2_max_poc_lsb as usize + 1))?;
+    }
+    r.skip(2)?; // sps_temporal_mvp_enabled_flag, strong_intra_smoothing_enabled_flag
+    if r.bit()? == 0 {
+        return None; // no VUI
+    }
+    if r.bit()? == 1 && r.u(8)? == 255 {
+        r.skip(32)?; // sar_width, sar_height
+    }
+    if r.bit()? == 1 {
+        r.skip(1)?; // overscan_appropriate_flag
+    }
+    if r.bit()? == 0 {
+        return None; // no video_signal_type
+    }
+    r.skip(4)?; // video_format, video_full_range_flag
+    if r.bit()? == 0 {
+        return None; // no colour_description
+    }
+    r.skip(8)?; // colour_primaries
+    Some(r.u(8)? as c_int)
+}
+
 const DV_AREA_WIDEST: (u64, u64) = (3, 1);
 const DV_AREA_NARROWEST: (u64, u64) = (1, 2);
 const DV_FULL_FRAME: (u64, u64) = (16, 9);
@@ -3837,8 +4114,8 @@ fn strip_hdr10plus_sei(nal: &[u8]) -> SeiStrip {
     SeiStrip::Rewrite(out)
 }
 
-/// An SEI payload with its emulation-prevention bytes removed (`00 00 03` reads as `00 00`), so
-/// message sizes count the bytes they describe.
+/// A NAL payload with its emulation-prevention bytes removed (`00 00 03` reads as `00 00`): an
+/// SEI's message sizes count the bytes they describe, and an SPS's fields read as written.
 fn sei_rbsp(ebsp: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ebsp.len());
     let mut zeros = 0;
@@ -3875,27 +4152,8 @@ fn nal_end(i: usize, nl: usize, size: usize) -> Option<usize> {
 /// short to hold them is not one. Both fields sit in the first bytes, ahead of any emulation-
 /// prevention byte a valid header can need there.
 fn h264_slice_is_intra(nal: &[u8]) -> bool {
-    let bits = nal.get(1..).unwrap_or(&[]);
-    let mut pos = 0usize;
-    let mut ue = || -> Option<u32> {
-        let bit = |p: usize| bits.get(p / 8).map(|b| (b >> (7 - p % 8)) & 1);
-        let mut zeros = 0;
-        while bit(pos)? == 0 {
-            zeros += 1;
-            pos += 1;
-            if zeros > 31 {
-                return None;
-            }
-        }
-        pos += 1;
-        let mut v = 0u32;
-        for _ in 0..zeros {
-            v = (v << 1) | u32::from(bit(pos)?);
-            pos += 1;
-        }
-        Some((1u32 << zeros) - 1 + v)
-    };
-    ue().and_then(|_| ue()).is_some_and(|t| t == 2 || t == 7)
+    let r = &mut RbspBits { b: nal.get(1..).unwrap_or(&[]), pos: 0 };
+    r.ue().and_then(|_| r.ue()).is_some_and(|t| t == 2 || t == 7)
 }
 
 /// What a video packet is as a random access point, as `packet_to_annexb` reads it. The one place the
@@ -9980,6 +10238,18 @@ pub(crate) fn demux(
                         is_hevc,
                     )
                 };
+                // Dolby Vision the container does not declare: RPUs in an HEVC stream with no record.
+                let mut rpu_scan = if is_hevc && file_dv.is_none() {
+                    let (trc, from_sps) = stream_transfer((*vcp).color_trc, &param_blob);
+                    if from_sps {
+                        crate::player::log(&format!(
+                            "ff: container transfer unspecified; the SPS says trc={trc}"
+                        ));
+                    }
+                    RpuOnlyScan::new(trc)
+                } else {
+                    RpuOnlyScan::NONE
+                };
                 let av1_ed: &[u8] = if (*vcp).extradata.is_null() || (*vcp).extradata_size <= 0 {
                     &[]
                 } else {
@@ -10126,6 +10396,25 @@ pub(crate) fn demux(
                             };
                             Keyframe::of(vp9_packet_to_frame(pkt_bytes, (*pkt).flags & AV_PKT_FLAG_KEY != 0, &mut aubuf))
                         } else {
+                            let pkt_bytes: &[u8] = if (*pkt).data.is_null() {
+                                &[]
+                            } else {
+                                std::slice::from_raw_parts((*pkt).data, (*pkt).size.max(0) as usize)
+                            };
+                            match rpu_scan.packet(pkt_bytes, nal_framing) {
+                                Some(RpuFinding::Found(dovi)) => {
+                                    crate::player::log(&format!(
+                                        "ff: Dolby Vision P{} bl_compat={} in the RPUs with no configuration record",
+                                        dovi.profile, dovi.bl_compat
+                                    ));
+                                    SHARED.note_rpu_dovi(dovi);
+                                }
+                                Some(RpuFinding::Refused { profile, trc }) => crate::player::log(&format!(
+                                    "ff: Dolby Vision P{profile} RPUs with no configuration record not declared: \
+                                     transfer trc={trc} is neither PQ nor HLG"
+                                )),
+                                None => {}
+                            }
                             packet_to_annexb(
                                 (*pkt).data,
                                 (*pkt).size.max(0) as usize,
