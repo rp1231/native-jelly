@@ -13,6 +13,50 @@ fn settle(page: &mut LibraryScreen, engine: &mut FocusEngine<u32>, fixture: &Fix
 
 fn strictly_between(v: f32, a: f32, b: f32) -> bool { v > a.min(b) + 1.0e-3 && v < a.max(b) - 1.0e-3 }
 
+fn back(page: &mut LibraryScreen, engine: &mut FocusEngine<u32>, fixture: &Fixture, before_move: u32) {
+    let input = ScreenEvent::Input(nj_machine::machine::InputEvent {
+        at: Tick::default(), source: nj_machine::machine::Source::Script,
+        kind: InputKind::Key { key: Key::Back, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false },
+    });
+    let (mut out, mut present) = (Vec::new(), nj_machine::present::Present::new());
+    page.step(&input, &fixture.cx(engine.current(OWNER)),
+        &mut Effects::new(&mut out, MachineId::Instance(InstanceId(19)), &mut present));
+    frame(page, engine, fixture, before_move);
+    for effect in out {
+        let Fx::Deliver(_, Delivery::Screen(ScreenEvent::Enter(Enter::Fresh { focus }))) = effect.fx else { continue; };
+        if let Outcome::Moved { from, to, by } = engine.enter(OWNER, page, focus, None, &fixture.cx(engine.current(OWNER))) {
+            deliver(page, engine, fixture, ScreenEvent::FocusMoved { from, to, by });
+        }
+    }
+}
+
+#[test]
+fn back_moves_to_the_top_grid_row_and_animates_both_departure_and_arrival() {
+    let _guard = nj_base::testlock::serial();
+    let fixture = Fixture::new();
+    let mut page = fixture.screen();
+    page.initial = false;
+    let mut engine = FocusEngine::new();
+    let start = page.key(page.pair.detail.elem_at(19).unwrap());
+    engine.set(OWNER, start, Some(page.pair.groups_config().detail), By::Restore);
+    deliver(&mut page, &mut engine, &fixture, ScreenEvent::FocusMoved { from: None, to: start, by: By::Restore });
+    settle(&mut page, &mut engine, &fixture, 0);
+    assert!(page.scroll_target > 0.5);
+    let lifted = page.pair.detail.rect_at(19, true, 1.0).w;
+    let rest = page.pair.detail.rect_at(1, false, 1.0).w;
+    back(&mut page, &mut engine, &fixture, 1990);
+    assert_eq!(page.grid_position(engine.current(OWNER)), Some((0, 1)));
+    assert_eq!(page.pair.detail.rect_at(1, true, 1.0).w, rest);
+    frame(&mut page, &mut engine, &fixture, 2000);
+    assert!(strictly_between(page.pair.detail.rect_at(1, true, 1.0).w, rest, lifted));
+
+    settle(&mut page, &mut engine, &fixture, 2016);
+    back(&mut page, &mut engine, &fixture, 4000);
+    assert_eq!(page.grid_position(engine.current(OWNER)), None);
+    frame(&mut page, &mut engine, &fixture, 4016);
+    assert!(strictly_between(page.layout.row_expansion(0), 0.0, 1.0));
+}
+
 #[test]
 fn a_tile_leaving_the_grid_keeps_its_release_scale_before_the_next_frame() {
     let _guard = nj_base::testlock::serial();
