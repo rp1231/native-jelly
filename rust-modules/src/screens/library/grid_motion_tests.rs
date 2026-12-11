@@ -13,6 +13,26 @@ fn settle(page: &mut LibraryScreen, engine: &mut FocusEngine<u32>, fixture: &Fix
 
 fn strictly_between(v: f32, a: f32, b: f32) -> bool { v > a.min(b) + 1.0e-3 && v < a.max(b) - 1.0e-3 }
 
+#[test]
+fn a_tile_leaving_the_grid_keeps_its_release_scale_before_the_next_frame() {
+    let _guard = nj_base::testlock::serial();
+    let fixture = Fixture::new();
+    let mut page = fixture.screen();
+    page.initial = false;
+    let mut engine = FocusEngine::new();
+    let start = page.key(page.pair.detail.elem_at(0).unwrap());
+    engine.set(OWNER, start, Some(page.pair.groups_config().detail), By::Restore);
+    deliver(&mut page, &mut engine, &fixture, ScreenEvent::FocusMoved { from: None, to: start, by: By::Restore });
+    settle(&mut page, &mut engine, &fixture, 0);
+    let lifted = page.pair.detail.rect_at(0, true, 1.0).w;
+    let rest = page.pair.detail.rect_at(1, false, 1.0).w;
+    direction(&mut page, &mut engine, &fixture, Dir::Up);
+    assert_ne!(engine.current(OWNER), Some(start));
+    assert_eq!(page.pair.detail.rect_at(0, false, 1.0).w, lifted);
+    frame(&mut page, &mut engine, &fixture, 2000);
+    assert!(strictly_between(page.pair.detail.rect_at(0, false, 1.0).w, rest, lifted));
+}
+
 /// Owner report items 4, 5 and 7: the tile losing focus returns to rest over frames, and the
 /// rows open and close their caption band over frames — sideways, down, and out of the grid.
 #[test]
