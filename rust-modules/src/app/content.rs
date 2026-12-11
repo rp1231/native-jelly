@@ -522,9 +522,15 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
     }
     // Mirror the transport after the entire input batch. Back followed by deliberate motion
     // leaves the gate open, and a request to exit releases it even before the page fades out.
-    let back_hidden = !exiting_player && !app.pages.surface_up()
-        && bridge::player(&app.pages).is_some_and(|player| player.back_cursor_hidden());
-    app.ptr.set_back_hidden(back_hidden);
+    let back_cursor = match bridge::player(&app.pages) {
+        Some(player) if !exiting_player && !app.pages.surface_up() => if player.back_cursor_hidden() {
+            super::input::BackCursor::Held
+        } else {
+            super::input::BackCursor::Woken
+        },
+        _ => super::input::BackCursor::Released,
+    };
+    app.ptr.sync_back_cursor(back_cursor);
     // …and the item context menu's committed row, for the same reason and at the same moment: it
     // is a surface on the shared stack, so what it decides reaches the loop as a request. The
     // dispatch asks the container for a navigation and takes the playback session's `&mut`,
