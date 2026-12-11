@@ -4447,6 +4447,17 @@ pub(crate) fn install_transcode_for_test(ps: &mut PlaybackSession, remux: bool, 
         crate::catalog::TranscodeDelivery::ProgressiveMkv
     };
 }
+#[cfg(test)]
+pub(crate) fn mark_auto_original_watched_for_test(ps: &mut PlaybackSession, watched: bool) {
+    ps.cur_auto_original_watched = watched;
+}
+#[cfg(test)]
+pub(crate) fn mark_fixed_quality_ceiling_for_test(
+    ps: &mut PlaybackSession,
+    ceiling: Option<crate::catalog::Ceiling>,
+) {
+    ps.cur_contract.ceiling = ceiling;
+}
 /// Test-only: state how the installed conversion delivers its subtitle, as a negotiation would.
 #[cfg(test)]
 pub(crate) fn set_subtitle_delivery_for_test(ps: &mut PlaybackSession, delivery: Option<crate::catalog::SubtitleDelivery>) {
@@ -4933,6 +4944,12 @@ pub(crate) fn is_segmented_hls(ps: &PlaybackSession) -> bool {
         cur_delivery(ps),
         crate::catalog::TranscodeDelivery::FixedHls { .. }
     )
+}
+/// Whether the live route is a progressive (direct-play or remux) Original stream that should
+/// pause and show Buffering on starvation, excluding Auto's Original supervisor so the hold
+/// cannot block Auto's Original -> HLS switch.
+pub(crate) fn is_progressive_original(ps: &PlaybackSession) -> bool {
+    !is_segmented_hls(ps) && cur_ceiling(ps).is_none() && !ps.cur_auto_original_watched
 }
 pub(crate) fn source_vcodec(ps: &PlaybackSession) -> String {
     ps.src_vcodec.clone()
@@ -9433,5 +9450,22 @@ mod implied_part_tests {
         assert_eq!(implied_part(&show), None, "a show is opened, never played as a file");
         let unknown = PmsMovie { kind: 3, rk: "999".into(), ..Default::default() };
         assert_eq!(implied_part(&unknown), None, "a key this process never listed implies nothing");
+    }
+
+    #[test]
+    fn is_progressive_original_excludes_hls_fixed_ceilings_and_auto_original_watch() {
+        let mut ps = PlaybackSession::IDLE;
+        assert!(is_progressive_original(&ps));
+
+        mark_auto_original_watched_for_test(&mut ps, true);
+        assert!(!is_progressive_original(&ps), "Auto Original supervisor is excluded");
+
+        mark_auto_original_watched_for_test(&mut ps, false);
+        mark_fixed_quality_ceiling_for_test(&mut ps, Some(crate::abr::Rung::P1080High.ceiling()));
+        assert!(!is_progressive_original(&ps), "fixed quality ceiling is excluded");
+
+        mark_fixed_quality_ceiling_for_test(&mut ps, None);
+        install_transcode_for_test(&mut ps, false, true);
+        assert!(!is_progressive_original(&ps), "segmented HLS is excluded");
     }
 }

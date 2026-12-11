@@ -604,6 +604,23 @@ pub(crate) fn aq_pops(q: *mut AuQueue) -> u64 {
     }
 }
 
+pub(crate) fn queue_ptr(q: Option<&Box<AuQueue>>) -> *mut AuQueue {
+    q.map_or(ptr::null_mut(), |q| &**q as *const AuQueue as *mut AuQueue)
+}
+
+/// True when the queue's producer will push no more AUs (null queue, EOF, or abort).
+pub(crate) fn aq_producer_done(q: *mut AuQueue) -> bool {
+    if q.is_null() {
+        return true;
+    }
+    unsafe {
+        libc::pthread_mutex_lock(ptr::addr_of_mut!((*q).m));
+        let done = (*q).eof != 0 || (*q).abort != 0;
+        libc::pthread_mutex_unlock(ptr::addr_of_mut!((*q).m));
+        done
+    }
+}
+
 pub(crate) fn aq_bytes(q: *mut AuQueue) -> c_long {
     if q.is_null() {
         return 0;
@@ -1074,5 +1091,23 @@ mod tests {
         assert_eq!(waiting.join().unwrap(), -1);
         aq_destroy(ap);
         aq_destroy(vp);
+    }
+
+    #[test]
+    fn aq_producer_done_reflects_eof_abort_and_null() {
+        assert!(aq_producer_done(ptr::null_mut()));
+        let mut q = aq_new(1024);
+        let qp = queue_ptr(Some(&q));
+        assert!(!aq_producer_done(qp));
+        aq_set_eof(qp);
+        assert!(aq_producer_done(qp));
+
+        let mut q2 = aq_new(1024);
+        let qp2 = queue_ptr(Some(&q2));
+        assert!(!aq_producer_done(qp2));
+        aq_abort(qp2);
+        assert!(aq_producer_done(qp2));
+
+        let _ = (&mut q, &mut q2);
     }
 }

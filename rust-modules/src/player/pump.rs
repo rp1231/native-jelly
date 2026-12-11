@@ -201,7 +201,7 @@ fn native_clock_silence_ms() -> Option<u32> {
 /// boundary, so a stream holding 5.6 s whose callback is 1.2 s late keeps playing and only a
 /// reserve the stopped clock has already outlasted counts. An unknowable reserve (`None`, the
 /// audio lane silent after an open or a seek) holds nothing, exactly as it arms no `StallGuard`.
-/// User Pause never reaches here — [`maybe_begin_hls_rebuffer`] returns before this on
+/// User Pause never reaches here — [`maybe_begin_rebuffer`] returns before this on
 /// `TX.paused` and restarts the observation — and an internal hold cannot re-arm, because the
 /// hold sets `prime_play`, which returns at the same place.
 fn native_clock_stopped(silence_ms: Option<u32>, buffered_ms: Option<i64>) -> bool {
@@ -245,19 +245,92 @@ fn rebuffer_request_is_current(
     requested && (requested_tail_ns < 0 || current_tail_ns <= requested_tail_ns)
 }
 
+/// Playable progressive reserve (fed ahead of presentation + queued AU span) in milliseconds,
+/// or `None` when no presentation callback has been observed yet.
+fn progressive_reserve_ms(eng: &Engine) -> Option<i64> {
+    let pres = SHARED.pres_fed.load(Relaxed);
+    if pres == super::engine::PRES_NONE || SHARED.dg_vpres_at.load(Relaxed) == 0 {
+        return None;
+    }
+    let vq = crate::aq::queue_ptr(eng.aq_video.as_ref());
+    let aq = crate::aq::queue_ptr(eng.aq_audio.as_ref());
+    let v_res = (eng.max_fed_video_pts - pres)
+        .max(0)
+        .saturating_add(crate::aq::aq_span_ns(vq));
+    let res_ns = if eng.max_fed_audio_pts > 0 {
+        let a_res = (eng.max_fed_audio_pts - pres)
+            .max(0)
+            .saturating_add(crate::aq::aq_span_ns(aq));
+        v_res.min(a_res)
+    } else {
+        v_res
+    };
+    Some(res_ns / 1_000_000)
+}
+
 /// Stop the INTERNAL A/V clock at a physical reserve boundary while leaving demux and feeding
 /// alive. This is intentionally not `TX.paused`: the viewer did not pause, and the whole point is
-/// to keep acquiring until `try_prime` sees enough measured runway to resume smoothly.
-fn maybe_begin_hls_rebuffer(ps: &crate::route::PlaybackSession, mt: &MainThread, eng: &mut Engine) {
-    if !crate::route::is_segmented_hls(ps)
+/// to keep acquiring until `try_prime` sees enough measured runway (HLS) or queue depth
+/// (progressive Original) to resume smoothly.
+fn maybe_begin_rebuffer(ps: &crate::route::PlaybackSession, mt: &MainThread, eng: &mut Engine) {
+    let hold_route = super::HoldRoute::of(
+        crate::route::is_segmented_hls(ps),
+        crate::route::preview_request(ps),
+        crate::route::is_progressive_original(ps),
+    );
+    if hold_route == super::HoldRoute::Unheld
         || eng.stage < Stage::Playing
         || eng.prime_play
         || TX.paused.load(Relaxed)
+        || SHARED.seeking.load(Relaxed)
+        || eng.rebase_pending
+        || (hold_route == super::HoldRoute::ProgressiveOriginal
+            && (eng.eos_pushed
+                || crate::aq::aq_producer_done(crate::aq::queue_ptr(eng.aq_video.as_ref()))))
     {
         // Each of these legitimately stops the native clock, so none of them may be read later as
         // a stalled one: a viewer paused for a minute must resume into playback, not into an
         // instant internal hold, and the tick after this hold releases must start counting again.
         restart_native_clock_watch();
+        SHARED.reset_progressive_rebuffer();
+        return;
+    }
+    if hold_route == super::HoldRoute::ProgressiveOriginal {
+        let qv_bytes = crate::aq::aq_bytes(crate::aq::queue_ptr(eng.aq_video.as_ref())) as i64;
+        SHARED
+            .progressive_video_queued_bytes
+            .store(qv_bytes, Relaxed);
+        let debt_tripped = SHARED.progressive_debt_tripped.load(Acquire);
+        let reserve_ms = progressive_reserve_ms(eng);
+        let silence_ms = native_clock_silence_ms();
+        let clock_stopped = native_clock_stopped(silence_ms, reserve_ms);
+        if !debt_tripped && !clock_stopped {
+            return;
+        }
+        let Some(pause_token) = SHARED.prepare_progressive_rebuffer_pause() else {
+            super::log("progressive: auto-rebuffer pause deferred by clock transition; will retry");
+            return;
+        };
+        let paused = unsafe { super::sink().pause(mt) };
+        match SHARED.complete_progressive_rebuffer_pause(pause_token, paused != 0) {
+            HlsPauseCompletion::Accepted => {}
+            HlsPauseCompletion::Refused => {
+                super::log("progressive: auto-rebuffer pause refused by Starfish; will retry");
+                return;
+            }
+            HlsPauseCompletion::Stale => {
+                super::log("progressive: auto-rebuffer pause result was stale; will retry");
+                return;
+            }
+        }
+        arm_live_clock_prime(eng);
+        super::log(&format!(
+            "progressive: auto-rebuffer pause debt={} reserve={}ms silent={}ms qv={}B",
+            debt_tripped,
+            reserve_ms.unwrap_or(-1),
+            silence_ms.map_or(-1, i64::from),
+            qv_bytes,
+        ));
         return;
     }
     // Consume atomically: a worker request racing this tick must either be the value returned here
@@ -1898,7 +1971,7 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
     // issuing Play. NOT while a seek is armed: on a resume the seek is armed before PLAYING, so
     // feeding first would present the file start for a frame before the seek repositions — a
     // visible jump. ----------
-    maybe_begin_hls_rebuffer(ps, mt, eng);
+    maybe_begin_rebuffer(ps, mt, eng);
     if eng.stage >= Stage::Playing && TX.feed_allowed() && TX.seek_to_ns.load(Relaxed) < 0 {
         if stream {
             // Two-lane feed, then the prime attempt — the ordering and the reason both live in
@@ -2597,3 +2670,7 @@ mod native_seek_pump_tests {
 #[cfg(all(test, feature = "hostsim"))]
 #[path = "dv_start_pump_tests.rs"]
 mod dv_start_pump_tests;
+
+#[cfg(all(test, feature = "hostsim"))]
+#[path = "progressive_rebuffer_pump_tests.rs"]
+mod progressive_rebuffer_pump_tests;

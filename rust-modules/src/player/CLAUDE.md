@@ -282,6 +282,20 @@ something.
   attempt at a time, follows reducer-approved superseding or rollback attempts, retries an exact
   failure without repeating route preparation, and applies the saved clock only after `Started`.
   Preserve the suspend/reload pairing if you touch playback.
+- **A starved direct-play stream at Quality=Original pauses and reads Buffering** instead of
+  playing in slow motion (`ClockHold::ProgressiveRebuffer`, issue #4, port of upstream Płyn #1441).
+  `pump::maybe_begin_rebuffer` holds on either arm: the clock debt (`clock_debt.rs`, a Page CUSUM
+  stepped by `Shared::note_native_position` from the position callback: k = 0.05, h = 100 ms,
+  reset while the app video queue holds more than 1 MiB) or a dead link (`native_clock_stopped`:
+  the native clock silent 1005 ms past a spent `progressive_reserve_ms`). `engine::try_prime`
+  releases it only when the stream ended (`aq_producer_done`) or the video OR audio queue is at its
+  byte cap, and does NOT wait for `decoder_ready` there: a hold lifts the feed-ahead throttle, so
+  a capped queue means Starfish is answering BufferFull and the accepted depth cannot grow. Never
+  held (`HoldRoute::of` / `route::is_progressive_original`): preview, a fixed quality ceiling,
+  Auto's Original-watched playback. A viewer Pause inside the hold sets `user_held` and stops
+  feeding, so the release cannot Play over it; a seek takes the clock from the hold at once
+  (`prepare_seek_pause`), unlike an HLS `Rebuffer` hold, which owns a recovery epoch. Tests:
+  `progressive_rebuffer_pump_tests.rs` (`ffi_host::refuse_feed_lane_for_test` models BufferFull).
 
 ## Verifying playback changes
 
