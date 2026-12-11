@@ -850,6 +850,9 @@ pub(crate) struct FailureContext {
     /// Force Direct Play was in effect for the failed attempt. It overrides every quality rung
     /// (Force always requests the original), so no rung can change the outcome.
     pub forced: bool,
+    /// Direct Play is Disabled for the failed attempt (so original-only streams cannot play
+    /// unless Direct Play is switched back to Auto).
+    pub direct_play_disabled: bool,
     /// The failed attempt has a Plex request that can be resolved again. A URL/dev-trigger
     /// playback has none, so nothing that retries can do anything.
     pub can_retry: bool,
@@ -896,9 +899,13 @@ pub(crate) fn failure_actions(kind: FailureKind, cx: FailureContext) -> Vec<Fail
                 }
             }
         }
-        // Only reachable under Force (`with_forced_playback_context`); without it there is no
-        // policy to relax.
-        K::PlaybackPolicy => {}
+        // Policy refusal: under Direct Play Disabled, switching back to Auto is the one fix.
+        // Under Force, the `cx.forced` arm above already handled it.
+        K::PlaybackPolicy => {
+            if cx.direct_play_disabled && cx.can_retry {
+                v.push(A::PlayAutomatically);
+            }
+        }
         _ => {
             if cx.can_retry {
                 if transient {
@@ -916,6 +923,7 @@ pub(crate) fn failure_actions(kind: FailureKind, cx: FailureContext) -> Vec<Fail
 pub(crate) fn failure_context(ps: &crate::route::PlaybackSession) -> FailureContext {
     FailureContext {
         forced: crate::route::forced_direct_play(ps) || failtest_forced(),
+        direct_play_disabled: crate::route::direct_play_disabled(ps) || failtest_disabled(),
         can_retry: crate::route::can_retry_current_play(ps),
         repair_idle: ps.repair_status == nj_platform::tv::sandbox::State::Idle,
     }
@@ -1028,34 +1036,46 @@ fn error_shape(
     no_video: bool,
     transcoding: bool,
     sub: crate::catalog::serverinfo::Subscription,
-    verdict: Option<&str>,
+    verdict: Option<&crate::route::PlayVerdict>,
     runtime: RuntimeFailure,
 ) -> ErrorShape {
     let no_pass = sub == crate::catalog::serverinfo::Subscription::No;
     // FIRST, because it is the earliest thing that can fail and the most certain thing we can say:
-    // the server adjudicated the request at `/decision` and refused BOTH lanes before any of the
-    // signals below could exist (no engine ran, so `no_video` is simply false here). The two lines
-    // it produces are different KINDS of sentence — ours states what happened, mapped from the
-    // decision CODE; the server's is quoted verbatim beneath it.
-    //
-    // `no_pass` is FALSE on this arm on purpose, and it stays false on a server we KNOW has no Plex
-    // Pass and even when the encoder the server names happens to be HEVC. The server told us the
-    // cause; naming a subscription beside it would be exactly the speculation the tristate rule
-    // forbids — and it would be wrong twice over, since the arm is reachable for any source the
-    // server's own ffmpeg cannot decode, which no subscription changes.
+    // the request was refused at `/decision` or by the app's own Direct Play policy before any of
+    // the signals below could exist (no engine ran, so `no_video` is simply false here). Only
+    // `PlayVerdict::Server` blames the server; `DirectPlayDisabled` and `Forced` name the app's
+    // own policy setting.
     if let Some(v) = verdict {
-        return ErrorShape {
-            kind: FailureKind::DecisionRefused,
-            caption: nj_platform::i18n::msg::widgets_failure_refused_c(),
-            // The panel's line is ours and static; the server's sentence rides on `detail`, whose
-            // surface (the full-screen read-out) is the one that can hold a whole sentence.
-            panel: nj_platform::i18n::msg::widgets_panel_refused(),
-            readout: nj_platform::i18n::msg::widgets_reason_refused(),
-            // OWNED since phase 9: the verdict is borrowed from the caller's session publication
-            // rather than from a `static mut`, so it cannot be lent for `'static`. One allocation,
-            // on the path where a playback has already failed.
-            detail: std::borrow::Cow::Owned(v.to_owned()),
-            no_pass: false,
+        return match v {
+            crate::route::PlayVerdict::Server(_) => ErrorShape {
+                kind: FailureKind::DecisionRefused,
+                caption: nj_platform::i18n::msg::widgets_failure_refused_c(),
+                // The panel's line is ours and static; the server's sentence rides on `detail`, whose
+                // surface (the full-screen read-out) is the one that can hold a whole sentence.
+                panel: nj_platform::i18n::msg::widgets_panel_refused(),
+                readout: nj_platform::i18n::msg::widgets_reason_refused(),
+                // OWNED since phase 9: the verdict is borrowed from the caller's session publication
+                // rather than from a `static mut`, so it cannot be lent for `'static`. One allocation,
+                // on the path where a playback has already failed.
+                detail: std::borrow::Cow::Owned(v.text().to_owned()),
+                no_pass: false,
+            },
+            crate::route::PlayVerdict::DirectPlayDisabled => ErrorShape {
+                kind: FailureKind::PlaybackPolicy,
+                caption: nj_platform::i18n::msg::widgets_failure_direct_play_disabled_c(),
+                panel: nj_platform::i18n::msg::widgets_panel_direct_play_disabled(),
+                readout: nj_platform::i18n::msg::widgets_verdict_direct_play_disabled(),
+                detail: std::borrow::Cow::Owned(v.text().to_owned()),
+                no_pass: false,
+            },
+            crate::route::PlayVerdict::Forced(_) => ErrorShape {
+                kind: FailureKind::PlaybackPolicy,
+                caption: nj_platform::i18n::msg::widgets_failure_forced_playback_c(),
+                panel: nj_platform::i18n::msg::widgets_panel_forced_playback(),
+                readout: nj_platform::i18n::msg::widgets_reason_forced_playback(),
+                detail: std::borrow::Cow::Owned(v.text().to_owned()),
+                no_pass: false,
+            },
         };
     }
     if no_video && transcoding {
@@ -1164,6 +1184,11 @@ fn playing_subscription(ps: &crate::route::PlaybackSession) -> crate::catalog::s
 /// user-facing sentence or firmware error string is parsed to decide it.
 fn with_forced_playback_context(mut shape: ErrorShape, forced: bool) -> ErrorShape {
     if !forced { return shape; }
+    if shape.kind == FailureKind::PlaybackPolicy {
+        // Already classified as a local policy refusal; keep its caption, panel, and verdict.
+        shape.no_pass = false;
+        return shape;
+    }
     if shape.kind == FailureKind::DecisionRefused {
         shape.kind = FailureKind::PlaybackPolicy;
         shape.caption = nj_platform::i18n::msg::widgets_failure_forced_playback_c();
@@ -1210,16 +1235,14 @@ pub(crate) fn error_now(ps: &crate::route::PlaybackSession) -> ErrorShape {
         SHARED.demux_no_video.load(Relaxed),
         crate::route::is_transcoding(ps),
         playing_subscription(&ps),
-        crate::route::play_verdict(ps),
+        crate::route::cur_verdict(ps),
         live_runtime_failure(ps),
     ), crate::route::forced_direct_play(ps))
 }
 
-/// A sample PMS refusal, for the `verdict` variant of the dev trigger below. Real wording: this is
-/// the sentence a server emits when the only encoder our profile asked for is one it does not have,
-/// which is issue #22's failure with the pre-#22 single-entry target chain.
-const FAILTEST_VERDICT: &str =
-    "Cannot convert this item. Implementation for video encoder 'hevc' not found.";
+/// Sample server refusal for the `verdict` variant of the dev trigger below.
+const FAILTEST_VERDICT: crate::route::PlayVerdict =
+    crate::route::PlayVerdict::Server(crate::catalog::Refusal::NoCompatibleStream);
 
 /// dev: `/tmp/nativejelly-failtest=<arm>` — force one variant of the failure read-out.
 ///
@@ -1260,15 +1283,22 @@ fn failtest_arm(ps: &crate::route::PlaybackSession) -> Option<ErrorShape> {
         // verdict sentence for a video format the engine cannot take, through the real resolver.
         "policy" => with_forced_playback_context(
             error_shape(false, false, sub,
-                Some(crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video).text()),
+                Some(&crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video)),
                 RuntimeFailure::Unknown),
             true,
+        ),
+        "disabled" => error_shape(
+            false,
+            false,
+            sub,
+            Some(&crate::route::PlayVerdict::DirectPlayDisabled),
+            RuntimeFailure::Unknown,
         ),
         _ => error_shape(
             false,
             true,
             sub,
-            Some(FAILTEST_VERDICT),
+            Some(&FAILTEST_VERDICT),
             RuntimeFailure::Unknown,
         ),
     })
@@ -1277,6 +1307,10 @@ fn failtest_arm(ps: &crate::route::PlaybackSession) -> Option<ErrorShape> {
 /// the action table sees the Force the arm's shape claims.
 fn failtest_forced() -> bool {
     nj_base::devtrig::read("failtest").is_some_and(|a| a.trim() == "policy")
+}
+/// dev: the `disabled` arm of `/tmp/nativejelly-failtest` stands for a Direct Play Disabled session.
+fn failtest_disabled() -> bool {
+    nj_base::devtrig::read("failtest").is_some_and(|a| a.trim() == "disabled")
 }
 
 /// Publish the jail read-out fixture on the same session fact the owned confirmation reads.
@@ -2454,10 +2488,10 @@ pub extern "C" fn acb_on_event(ev: c_long, reply: *const c_char) {
 
 /// The shape the `failtest=policy` arm builds, for tests outside this module.
 #[cfg(test)]
-pub(crate) fn failtest_policy_shape_for_test(verdict: &str) -> ErrorShape {
+pub(crate) fn failtest_policy_shape_for_test(verdict: &crate::route::PlayVerdict) -> ErrorShape {
     with_forced_playback_context(
         error_shape(false, false, crate::catalog::serverinfo::Subscription::Yes, Some(verdict), RuntimeFailure::Unknown),
-        true,
+        matches!(verdict, crate::route::PlayVerdict::Forced(_)),
     )
 }
 
@@ -2473,10 +2507,13 @@ pub(crate) fn every_failure_row() -> Vec<(FailureKind, FailureContext, Vec<Failu
     let mut out = Vec::new();
     for kind in kinds {
         for forced in [false, true] {
-            for can_retry in [false, true] {
-                for repair_idle in [false, true] {
-                    let cx = FailureContext { forced, can_retry, repair_idle };
-                    out.push((kind, cx, failure_actions(kind, cx)));
+            for direct_play_disabled in [false, true] {
+                if forced && direct_play_disabled { continue; }
+                for can_retry in [false, true] {
+                    for repair_idle in [false, true] {
+                        let cx = FailureContext { forced, direct_play_disabled, can_retry, repair_idle };
+                        out.push((kind, cx, failure_actions(kind, cx)));
+                    }
                 }
             }
         }
@@ -2515,9 +2552,10 @@ mod tests {
     #[test]
     fn forced_policy_refusal_does_not_claim_the_server_cannot_convert() {
         use crate::catalog::serverinfo::Subscription as Sub;
-        let reason = "Force Direct Play is on, and this audio format can’t play without conversion.";
+        let verdict = crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Audio);
+        let reason = verdict.text();
         let forced = with_forced_playback_context(
-            error_shape(false, false, Sub::No, Some(reason), RuntimeFailure::Unknown), true);
+            error_shape(false, false, Sub::No, Some(&verdict), RuntimeFailure::Unknown), true);
         assert_eq!(forced.kind, FailureKind::PlaybackPolicy);
         assert_eq!(forced.kind.code(), "playback_policy");
         assert_eq!(forced.detail, reason);
@@ -2525,10 +2563,25 @@ mod tests {
         assert!(!forced.caption.to_str().unwrap().contains("convert"));
         assert!(forced.panel.contains("automatic fallback is disabled"));
         assert!(!forced.no_pass);
+        let server_verdict = crate::route::PlayVerdict::Server(crate::catalog::Refusal::NoCompatibleStream);
         let server = with_forced_playback_context(
-            error_shape(false, true, Sub::No, Some("PMS cannot convert this item"), RuntimeFailure::Unknown), false);
+            error_shape(false, true, Sub::No, Some(&server_verdict), RuntimeFailure::Unknown), false);
         assert_eq!(server.kind, FailureKind::DecisionRefused);
         assert!(server.readout.contains("server"));
+    }
+
+    #[test]
+    fn direct_play_disabled_refusal_does_not_blame_the_server() {
+        let _g = nj_base::testlock::serial();
+        let mut ps = crate::route::PlaybackSession::default();
+        crate::route::refuse_for_test(&mut ps, crate::route::PlayVerdict::DirectPlayDisabled);
+        let shape = error_now(&ps);
+        assert_eq!(shape.kind, FailureKind::PlaybackPolicy);
+        assert_eq!(shape.kind.code(), "playback_policy");
+        assert_eq!(shape.detail, crate::route::PlayVerdict::DirectPlayDisabled.text());
+        assert!(!shape.readout.contains("server"));
+        assert!(!shape.caption.to_str().unwrap().contains("server"));
+        assert!(!shape.no_pass);
     }
 
     /// **Each cause converts to its own telemetry class, under the code it always had.** The class
@@ -2565,7 +2618,7 @@ mod tests {
     /// every rung Force overrides. The fix is the one change that re-enables the fallback.
     #[test]
     fn forced_direct_play_offers_the_fix_and_never_the_quality_ladder() {
-        let cx = FailureContext { forced: true, can_retry: true, repair_idle: true };
+        let cx = FailureContext { forced: true, direct_play_disabled: false, can_retry: true, repair_idle: true };
         let row = failure_actions(FailureKind::PlaybackPolicy, cx);
         assert_eq!(row.first(), Some(&FailureAction::PlayAutomatically));
         assert!(!row.contains(&FailureAction::ChangeQuality), "{row:?}");
@@ -2573,6 +2626,20 @@ mod tests {
         // the owner's chosen read-out: the fix and Back — the support facts are the footer, never
         // a control of their own
         assert_eq!(row, [FailureAction::PlayAutomatically, FailureAction::Back]);
+    }
+
+    #[test]
+    fn direct_play_disabled_offers_play_automatically_when_retryable() {
+        let cx = FailureContext { forced: false, direct_play_disabled: true, can_retry: true, repair_idle: true };
+        assert_eq!(
+            failure_actions(FailureKind::PlaybackPolicy, cx),
+            [FailureAction::PlayAutomatically, FailureAction::Back]
+        );
+        let no_retry = FailureContext { forced: false, direct_play_disabled: true, can_retry: false, repair_idle: true };
+        assert_eq!(
+            failure_actions(FailureKind::PlaybackPolicy, no_retry),
+            [FailureAction::Back]
+        );
     }
 
     /// **Offer an action only if it can change the outcome**, over the whole table: no quality
@@ -2590,7 +2657,7 @@ mod tests {
             assert_eq!(row.iter().filter(|a| **a == A::Back).count(), 1, "{at}");
             if cx.forced {
                 assert!(!row.contains(&A::ChangeQuality), "Force overrides every rung — {at}");
-            } else {
+            } else if !(kind == K::PlaybackPolicy && cx.direct_play_disabled) {
                 assert!(!row.contains(&A::PlayAutomatically), "nothing to switch off — {at}");
             }
             if !cx.can_retry {
@@ -2607,7 +2674,7 @@ mod tests {
             assert_eq!(row.contains(&A::Repair), kind == K::JailMissingRtkmem && cx.repair_idle, "{at}");
         }
         // and a transient failure without Force keeps both of its recoveries
-        let cx = FailureContext { forced: false, can_retry: true, repair_idle: true };
+        let cx = FailureContext { forced: false, direct_play_disabled: false, can_retry: true, repair_idle: true };
         let row = failure_actions(K::PlaybackInterrupted, cx);
         assert_eq!(&row[..2], &[A::TryAgain, A::ChangeQuality]);
     }
@@ -3341,15 +3408,15 @@ mod tests {
     #[test]
     fn a_refused_decision_quotes_the_server_and_never_names_a_subscription() {
         use crate::catalog::serverinfo::Subscription as Sub;
-        const VP9: &str =
-            "Cannot convert this item. Implementation for video encoder 'vp9' not found.";
+        let verdict = crate::route::PlayVerdict::Server(crate::catalog::Refusal::NoCompatibleStream);
+        let expected_detail = verdict.text().to_owned();
         for sub in [Sub::Unknown, Sub::No, Sub::Yes] {
             // graded with `no_video`/`transcoding` BOTH set — the arm that would otherwise win
             let e = error_shape(
                 true,
                 true,
                 sub,
-                Some(VP9),
+                Some(&verdict),
                 RuntimeFailure::PlaybackInterrupted,
             );
             assert_eq!(
@@ -3357,7 +3424,7 @@ mod tests {
                 "({sub:?})"
             );
             assert_eq!(
-                e.detail, VP9,
+                e.detail, expected_detail,
                 "the server's sentence is reproduced unedited ({sub:?})"
             );
             assert!(
@@ -3379,23 +3446,10 @@ mod tests {
             false,
             true,
             Sub::No,
-            Some("Implementation for video encoder 'hevc' not found."),
+            Some(&verdict),
             RuntimeFailure::PlaybackInterrupted,
         );
         assert!(!e.no_pass);
-        // a server that refused without saying why: the reason still lands, the quote line does not
-        let e = error_shape(
-            false,
-            true,
-            Sub::No,
-            Some(""),
-            RuntimeFailure::PlaybackInterrupted,
-        );
-        assert_eq!(e.readout, "The server cannot play or convert this file");
-        assert!(
-            e.detail.is_empty(),
-            "an empty verdict draws no quote line at all"
-        );
     }
 
     /// **The subscription the read-out states is the FAILING ITEM's server's, not the current
