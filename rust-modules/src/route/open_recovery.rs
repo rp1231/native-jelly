@@ -55,9 +55,9 @@ pub(crate) enum OpenFailure {
     Refused { num: Option<i32> },
     /// The Load budget ran out with the pipeline silent.
     TimedOut,
-    /// The pipeline took the Load and a few access units of native surround Opus, then stopped
-    /// accepting with both our queues full and no picture (`player::native_stall`). Names the
-    /// audio as a `num=200` does.
+    /// The pipeline took the Load and a few access units of native audio (surround Opus or DTS),
+    /// then stopped accepting with both our queues full and no picture (`player::native_stall`).
+    /// Names the audio as a `num=200` does.
     Stalled,
     /// The demuxer refused an Opus track whose header disagrees with the Load declaration
     /// (`Shared::native_audio_header_refused`): the decoder was never asked.
@@ -427,6 +427,23 @@ mod tests {
         m.on_load_started();
         assert_eq!(m.on_first_picture(), None, "a named refusal needs no proof");
         assert_eq!(m.on_failure(&failed(OpenFailure::Stalled, opus(6))).action, Action::Pass);
+    }
+
+    #[test]
+    fn a_silent_dts_stall_records_named_refusal_under_auto_and_force() {
+        for channels in [2, 6] {
+            let dts = FedAudio { codec: "dts".into(), channels };
+            let auto = OpenRecovery::default().on_failure(&failed(OpenFailure::Stalled, Some(dts.clone())));
+            assert_eq!(auto.record, Some(Record::Named(dts.clone())));
+            assert_eq!(auto.action, Action::Convert(dts.clone()));
+
+            let forced = OpenRecovery::default().on_failure(&OpenFacts {
+                forced: true,
+                ..failed(OpenFailure::Stalled, Some(dts.clone()))
+            });
+            assert_eq!(forced.record, Some(Record::Named(dts)));
+            assert_eq!(forced.action, Action::Pass);
+        }
     }
 
     #[test]

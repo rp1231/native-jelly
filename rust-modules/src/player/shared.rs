@@ -626,6 +626,10 @@ pub(crate) struct Shared {
     /// declaration (`ff::opus_stream_matches_load`). An UNSUPPORTED SOURCE, published beside
     /// `demux_failed`: the television's decoder was never asked, so it is never decoder evidence.
     pub native_audio_header_refused: AtomicBool,
+    /// The Opus or DTS track the demuxer is feeding natively this session (not converted, not in
+    /// a carrier), packed by `native_stall::Kind::pack`; 0 until its first AU is pushed. The
+    /// native-audio stall watchdog watches only what this names.
+    pub native_audio_fed: AtomicU64,
     /// issue #74 D.1: the epoch this session last logged "native: loadCompleted while Load in
     /// flight — deferring" for — 0 = never. `epoch` is monotonic and never 0 for a real session
     /// ([`NativeSessionState::next`] skips 0 on wraparound), so comparing against this is enough
@@ -983,6 +987,7 @@ impl Shared {
             start_queued: AtomicBool::new(false),
             load_refusal_num: AtomicI32::new(NO_LOAD_REFUSAL),
             native_audio_header_refused: AtomicBool::new(false),
+            native_audio_fed: AtomicU64::new(0),
             native_load_deferred_logged_epoch: AtomicU32::new(0),
             native_load_elapsed_ms: AtomicU64::new(0),
             playback_trace: Mutex::new(super::report::PlaybackTrace::new()),
@@ -1661,6 +1666,7 @@ impl Shared {
         self.load_timed_out.store(false, Ordering::Relaxed);
         self.load_refusal_num.store(NO_LOAD_REFUSAL, Ordering::Relaxed);
         self.native_audio_header_refused.store(false, Ordering::Relaxed);
+        self.native_audio_fed.store(0, Ordering::Release);
         // NB: desired_sub_idx is NOT reset here — like desired_audio_idx it persists across
         // seeks/reloads so a reload-based seek keeps the chosen subtitle. It is reset on a new
         // item (player::reset_subtitle). ASS packets are immutable file facts, not
@@ -1793,6 +1799,17 @@ impl Shared {
                 hold: ClockHold::Initial,
             };
         }
+    }
+
+    /// The demuxer pushed an AU of a natively fed Opus or DTS track (`ff::demux`).
+    pub(crate) fn publish_native_audio_fed(&self, kind: super::native_stall::Kind, channels: u32) {
+        self.native_audio_fed
+            .store(super::native_stall::Kind::pack(Some((kind, channels))), Ordering::Release);
+    }
+
+    /// The natively fed Opus or DTS track this session, if the demuxer has pushed one.
+    pub(crate) fn native_audio_fed(&self) -> Option<(super::native_stall::Kind, u32)> {
+        super::native_stall::Kind::unpack(self.native_audio_fed.load(Ordering::Acquire))
     }
 
     /// Reserve an internal Pause and start accepting recovery segments BEFORE the FFI call. A

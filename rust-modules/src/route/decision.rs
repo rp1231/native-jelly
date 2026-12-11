@@ -7825,6 +7825,11 @@ pub(crate) fn feed_native_audio_for_test(ps: &mut PlaybackSession, codec: &str, 
     }, 0));
 }
 
+#[cfg(all(test, feature = "hostsim"))]
+pub(crate) fn force_direct_play_for_test(ps: &mut PlaybackSession) {
+    ps.direct_play_mode = DirectPlayMode::Forced;
+}
+
 /// Hand a pre-picture failure to this request's recovery.
 pub(crate) fn open_recovery_failure(
     ps: &mut PlaybackSession,
