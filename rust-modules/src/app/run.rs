@@ -3394,6 +3394,50 @@ mod lifecycle_regression_tests {
         );
     }
 
+    #[test]
+    fn magic_remote_back_tolerates_motion_and_pointer_hide_in_the_same_sdl_batch() {
+        use crate::ui::consts::{WCODE_BACK, WCODE_POINTER_HIDDEN};
+        let _serial = nj_base::testlock::serial();
+        let mut app = app();
+        super::super::bridge::show_page(&mut app.pages, AppArg::Player);
+        frame(&mut app, 16);
+        super::super::bridge::player_mut(&mut app.pages).unwrap().hud.until = 5_000;
+        let mut fr = Frame::begin(&app.player.session, app.bridge.metadata_view());
+        let motion = |app: &mut App, fr: &mut Frame, x: i32| {
+            app.ev[20..24].copy_from_slice(&x.to_ne_bytes());
+            app.ev[24..28].copy_from_slice(&400i32.to_ne_bytes());
+            event(app, fr, SDL_MOUSEMOTION);
+        };
+        let back = |app: &mut App, fr: &mut Frame| {
+            app.ev = encode_key(0, WCODE_BACK, true);
+            event(app, fr, SDL_KEYDOWN);
+            app.ev = encode_key(0, WCODE_BACK, false);
+            event(app, fr, SDL_KEYUP);
+        };
+
+        motion(&mut app, &mut fr, 500);
+        back(&mut app, &mut fr);
+        motion(&mut app, &mut fr, 502);
+        app.ev = encode_key(0, WCODE_POINTER_HIDDEN, true);
+        event(&mut app, &mut fr, SDL_KEYDOWN);
+        let inputs = std::mem::take(&mut app.inputs);
+        super::super::bridge::frame(
+            &mut app.pages, &mut app.bridge, nj_machine::machine::Tick { ms: 32, dt_us: 16_000 }, inputs,
+        );
+        content_requests(&mut app, &fr);
+        assert!(app.ptr.cur_hidden);
+        assert!(app.ptr.click_is_ok(true, true));
+        assert!(super::super::bridge::player(&app.pages).unwrap().hud.dismissed);
+
+        motion(&mut app, &mut fr, 499);
+        back(&mut app, &mut fr);
+        let inputs = std::mem::take(&mut app.inputs);
+        super::super::bridge::frame(
+            &mut app.pages, &mut app.bridge, nj_machine::machine::Tick { ms: 48, dt_us: 16_000 }, inputs,
+        );
+        assert_eq!(app.bridge.take_player_reqs(), [crate::screens::registry::PlayerReq::Exit]);
+    }
+
     fn event(app: &mut App, fr: &mut Frame, et: u32) {
         app.ev[..4].copy_from_slice(&et.to_ne_bytes());
         unsafe {
