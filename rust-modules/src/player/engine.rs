@@ -7067,7 +7067,7 @@ mod off_frame_release_tests {
         assert_eq!(shape.kind.code(), "release_timeout");
         let actions = crate::player::failure_actions(
             shape.kind,
-            crate::player::FailureContext { forced: false, can_retry: true, repair_idle: true },
+            crate::player::FailureContext { forced: false, direct_play_disabled: false, can_retry: true, repair_idle: true },
         );
         assert!(actions.contains(&crate::player::FailureAction::TryAgain), "{actions:?}");
 

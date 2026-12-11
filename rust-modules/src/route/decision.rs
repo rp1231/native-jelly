@@ -4356,6 +4356,10 @@ pub(crate) fn play_resolution_failed(ps: &PlaybackSession) -> bool {
 /// caption, the read-out itself, and the diagnostics panel when it is open), and every one of them
 /// only reads it. The borrow lives until the next main-thread write, which is `apply_plan` or
 /// `request_play` — neither of which can run inside a frame's draw.
+pub(crate) fn cur_verdict(ps: &PlaybackSession) -> Option<&PlayVerdict> {
+    ps.play_verdict.as_ref()
+}
+#[cfg(test)]
 pub(crate) fn play_verdict(ps: &PlaybackSession) -> Option<&str> {
     ps.play_verdict.as_ref().map(PlayVerdict::text)
 }
@@ -5748,6 +5752,10 @@ pub(crate) fn select_subtitle_position(position: SubtitlePosition, reply: Option
 
 pub(crate) fn forced_direct_play(ps: &PlaybackSession) -> bool {
     ps.direct_play_mode == DirectPlayMode::Forced
+}
+pub(crate) fn direct_play_disabled(ps: &PlaybackSession) -> bool {
+    ps.direct_play_mode == DirectPlayMode::Disabled
+        || matches!(ps.play_verdict, Some(PlayVerdict::DirectPlayDisabled))
 }
 
 pub(crate) fn audio_track_direct_plays(ps: &PlaybackSession, codec: &str, channels: i64) -> bool {
