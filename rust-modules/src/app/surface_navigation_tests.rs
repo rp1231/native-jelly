@@ -401,7 +401,7 @@ fn player_diagnostics_hide_behind_any_open_player_overlay() {
 /// A keyboard can belong to any mounted field. A page that merely has a field does
 /// not take a stale commit before the keyboard is opened.
 #[test]
-fn the_back_on_home_page_owns_committed_text_and_the_rest_of_settings_does_not() {
+fn text_goes_to_an_open_keyboard_and_not_to_a_closed_back_on_home_field() {
     let _g = nj_base::testlock::serial();
     let mut d = Dispatcher::<AppHost>::new();
     let mut rig = Bridge::for_test(|| 0);
