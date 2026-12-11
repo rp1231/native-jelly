@@ -502,7 +502,7 @@ fn an_unconfirmed_profile_5_withdraws_video_copy() {
             eac3_only(),
             Vec::new(),
             |env| {
-                env.dv_capability = Some(capability);
+                env.dv_capability = capability;
                 if let Some(item) = env.cached_item.as_mut() {
                     item.dovi = p5();
                 }
@@ -722,7 +722,7 @@ fn resolve_dv(answer: &str) -> Plan {
         vec![jf_track(1, "dca", 6, "eng", true)],
         Vec::new(),
         |env| {
-            env.dv_capability = Some(nj_platform::devcaps::dv::DvCapability::Supported);
+            env.dv_capability = nj_platform::devcaps::dv::DvCapability::Supported;
             if let Some(item) = env.cached_item.as_mut() {
                 item.dovi = crate::metadata::Dovi { present: true, profile: 8, bl_compat: 1, ..crate::metadata::Dovi::NONE };
             }

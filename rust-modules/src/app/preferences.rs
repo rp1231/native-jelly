@@ -47,6 +47,12 @@ pub(super) fn execute(command: PreferenceCmd) {
                 nj_machine::idle::invalidate();
             });
         }
+        PreferenceCmd::DolbyVision { value, reply } => {
+            let _ = nj_base::storage_worker::submit_retained(move || {
+                let _ = reply.send(crate::route::set_dolby_vision_mode(value));
+                nj_machine::idle::invalidate();
+            });
+        }
         PreferenceCmd::NextEpisode { mode, reply } => {
             let _ = nj_base::storage_worker::submit_retained(move || {
                 let _ = reply.send(crate::route::set_next_episode_mode(mode));

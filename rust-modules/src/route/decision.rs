@@ -4824,14 +4824,12 @@ fn set_stream_declaration_with_capability(
     immersive: bool,
     capability: nj_platform::devcaps::dv::DvCapability,
 ) -> bool {
-    let decision = crate::metadata::DvDecision {
+    let decision = super::frozen_dv_decision(
+        dolby_vision_mode(),
         capability,
-        presentation: dovi.presentation_for_codec(
-            !crate::metadata::dv_withheld(),
-            capability,
-            vc,
-        ),
-    };
+        dovi,
+        vc,
+    );
     if decision.presentation.refusal().is_some() {
         crate::player::log(&format!(
             "playurl: refusing Dolby Vision declaration capability={} presentation={}",
@@ -6204,8 +6202,8 @@ impl ResolveEnv {
             start_ns: 0,
             audio_enhancements: crate::player::audio_enhancements(),
             caps: crate::catalog::capabilities::start_caps(),
-            #[cfg(test)]
-            dv_capability: None,
+            dolby_vision_mode: dolby_vision_mode(),
+            dv_capability: nj_platform::devcaps::dv::capability(),
         }
     }
 }
@@ -6225,14 +6223,13 @@ fn playback_preview_with_capability(
         Some(ep) => (ep.part.as_str(), ep.vcodec.as_str()),
         None => (d.part.as_str(), d.vcodec.as_str()),
     };
-    let presentation = match capability {
-        Some(capability) => d.dovi.presentation_for_codec(
-            !crate::metadata::dv_withheld(),
-            capability,
-            vcodec,
-        ),
-        None => d.dovi.presentation_now(vcodec),
-    };
+    let presentation = super::frozen_dv_decision(
+        dolby_vision_mode(),
+        capability.unwrap_or_else(nj_platform::devcaps::dv::capability),
+        d.dovi,
+        vcodec,
+    )
+    .presentation;
     let mode = direct_play_mode();
     // An audio track the viewer chose on this page is the only one Play may carry
     // (`ResolveEnv::audio_explicit`), so the answer is about that track alone.
@@ -9297,6 +9294,22 @@ pub(crate) fn set_instant_dpad_seeking(value: InstantDpadSeeking) -> bool {
     saved
 }
 
+/// Cached after durable storage; no session IO occurs on the route/preview path.
+static DOLBY_VISION_MODE: AtomicU8 = AtomicU8::new(0);
+pub(crate) fn dolby_vision_mode() -> DolbyVisionMode { DolbyVisionMode::from_index(DOLBY_VISION_MODE.load(Ordering::Relaxed)) }
+pub(crate) fn restore_dolby_vision_mode(value: DolbyVisionMode) {
+    #[cfg(test)]
+    nj_base::testlock::assert_held("playback navigation preference");
+    DOLBY_VISION_MODE.store(value.index(), Ordering::Relaxed);
+}
+pub(crate) fn set_dolby_vision_mode(value: DolbyVisionMode) -> bool {
+    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_dolby_vision_mode(value)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { restore_dolby_vision_mode(value); nj_machine::idle::invalidate(); }
+    saved
+}
+
 /// Cached after durable storage; no session IO occurs on the input/frame path.
 static EPISODE_NAVIGATION: AtomicU8 = AtomicU8::new(1);
 pub(crate) fn episode_navigation() -> EpisodeNavigation { EpisodeNavigation::from_index(EPISODE_NAVIGATION.load(Ordering::Relaxed)) }
@@ -9407,6 +9420,32 @@ mod playback_navigation_settings_tests {
         assert!(!failed_dpad && !failed_buttons);
         assert_eq!(instant_dpad_seeking(), InstantDpadSeeking::On);
         assert_eq!(episode_navigation(), EpisodeNavigation::Off);
+    }
+
+    #[test]
+    fn dolby_vision_mode_gates_preview_and_stream_declaration() {
+        let _g = nj_base::testlock::serial();
+        let _session = crate::catalog::session::TempSession::new("dv-mode-gate");
+        struct Restore(DolbyVisionMode);
+        impl Drop for Restore { fn drop(&mut self) { restore_dolby_vision_mode(self.0); } }
+        let _restore = Restore(dolby_vision_mode());
+
+        assert!(set_dolby_vision_mode(DolbyVisionMode::Off));
+        assert_eq!(dolby_vision_mode(), DolbyVisionMode::Off);
+        assert_eq!(crate::catalog::session::load().dolby_vision_mode(), DolbyVisionMode::Off);
+
+        let p8 = crate::metadata::Dovi { present: true, profile: 8, bl_compat: 1, ..crate::metadata::Dovi::NONE };
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        assert!(set_stream_declaration_for_test(
+            &mut ps, "hevc", "eac3", 23.976, p8, false, nj_platform::devcaps::dv::DvCapability::Supported,
+        ));
+        assert_eq!(ps.stream_dv_decision.capability, nj_platform::devcaps::dv::DvCapability::Supported);
+        assert_eq!(ps.stream_dv_decision.presentation, crate::metadata::DvPresentation::NotDv);
+
+        let p5 = crate::metadata::Dovi { present: true, profile: 5, bl_compat: 0, ..crate::metadata::Dovi::NONE };
+        assert!(!set_stream_declaration_for_test(
+            &mut ps, "hevc", "eac3", 23.976, p5, false, nj_platform::devcaps::dv::DvCapability::Supported,
+        ));
     }
 }
 

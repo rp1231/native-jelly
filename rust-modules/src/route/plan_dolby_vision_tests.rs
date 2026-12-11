@@ -752,3 +752,25 @@ fn unknown_dimensions_fail_open_and_the_codec_half_still_gates() {
         "the pipeline cannot feed it at any size"
     );
 }
+
+#[test]
+fn frozen_dv_decision_gates_presentation_without_altering_probed_capability() {
+    use crate::catalog::session::DolbyVisionMode;
+    use crate::metadata::{Dovi, DvPresentation};
+    use nj_platform::devcaps::dv::DvCapability;
+
+    let p5 = Dovi { present: true, profile: 5, bl_compat: 0, el_present: false, ..Dovi::NONE };
+    let p8 = Dovi { present: true, profile: 8, bl_compat: 1, el_present: false, ..Dovi::NONE };
+
+    let auto_p5 = super::frozen_dv_decision(DolbyVisionMode::Auto, DvCapability::Supported, p5, "hevc");
+    assert_eq!(auto_p5.capability, DvCapability::Supported);
+    assert_eq!(auto_p5.presentation.declared().map(|n| n.profile_id), Some(5));
+
+    let off_p5 = super::frozen_dv_decision(DolbyVisionMode::Off, DvCapability::Supported, p5, "hevc");
+    assert_eq!(off_p5.capability, DvCapability::Supported, "probed capability stays untouched");
+    assert_eq!(off_p5.presentation, DvPresentation::Refuse("no cross-compatible base layer"));
+
+    let off_p8 = super::frozen_dv_decision(DolbyVisionMode::Off, DvCapability::Supported, p8, "hevc");
+    assert_eq!(off_p8.capability, DvCapability::Supported);
+    assert_eq!(off_p8.presentation, DvPresentation::NotDv);
+}
