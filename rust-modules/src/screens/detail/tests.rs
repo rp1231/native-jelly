@@ -357,6 +357,30 @@ fn refresh_obligation_is_logical_state_without_a_restore_intent() {
 }
 
 #[test]
+fn failed_detail_replaces_play_with_a_retry_for_the_same_item() {
+    let guard = nj_base::testlock::serial();
+    let sid = ServerId::UNSET;
+    test_store().run(MetadataCmd::Clear);
+    let mut screen = bare(&guard, sid, "show");
+    let generation = crate::metadata::begin_detail_for_test(test_store().adapter_ref(), sid, "show");
+    let (state, adapter) = test_store().split_for_test();
+    crate::metadata::land_detail_for_test(state, adapter, sid, "show", generation, None);
+
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let play = FocusKey { entry: EntryId(7), elem: hero::ELEM_PLAY };
+    let context = cx(&measure, Some(play.elem));
+    let retry = screen.reconcile(play, &context);
+    assert_ne!(retry, play, "the failed item cannot play");
+    assert!(screen.place(&play.elem, &context, At::Drawn).is_none());
+    assert!(screen.place(&retry.elem, &context, At::Drawn).is_some());
+
+    let (_, pressed) = step(&mut screen, &ScreenEvent::Activate(retry.elem), Some(retry.elem));
+    apply_metadata_effects(&pressed);
+    assert_eq!(crate::metadata::detail_generation_for_test(test_store().adapter_ref()), generation + 1);
+    test_store().run(MetadataCmd::Clear);
+}
+
+#[test]
 fn detail_enter_preserves_the_refresh_truth_table_without_focus_restoration() {
     let guard = nj_base::testlock::serial();
     let sid = ServerId::UNSET;
