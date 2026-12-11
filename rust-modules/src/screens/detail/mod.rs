@@ -91,6 +91,16 @@ const _: () = assert!(about::ABOUT_ELEM_RANGE_END == extras::EXTRAS_ELEM_RANGE_S
 const _: () = assert!(extras::EXTRAS_ELEM_RANGE_END == collection::COLLECTION_ELEM_RANGE_START);
 const _: () = assert!(collection::COLLECTION_ELEM_RANGE_END <= FIRST_ITEM_ELEM);
 
+const RETRY_ELEM: u32 = hero::HERO_ELEM_RANGE_END - 1;
+const RETRY_GROUP: GroupId = GroupId(9);
+
+fn failure_overlay() -> crate::ui::widgets::StatusOverlay<'static> {
+    use crate::ui::widgets::{StatusKind, StatusOverlay};
+    StatusOverlay::new(Rect::FULL, nj_platform::i18n::msg::browse_home_failed_c(), StatusKind::Failed)
+        .page(crate::ui::icons::Icon::ServerBadgeMinus)
+        .action(nj_platform::i18n::msg::browse_action_retry_c())
+}
+
 #[derive(Clone)]
 struct RestoreIntent {
     spot: Spot,
@@ -996,7 +1006,12 @@ impl DetailScreen {
         Self::section_block_h(section, d, measure) + self.band_open(section)
     }
 
+    fn failed(&self, meta: crate::metadata::MetadataView<'_>) -> bool {
+        self.detail(meta).is_none() && meta.detail_request_status(self.sid, &self.rk) == Some(false)
+    }
+
     fn locate(&self, elem: u32, meta: crate::metadata::MetadataView<'_>) -> Option<Located> {
+        if self.failed(meta) { return None; }
         self.locate_with(elem, self.detail(meta).is_some(), self.tracks_available(meta))
     }
 
@@ -1131,6 +1146,19 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Focusable<H> for D
     fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
         let meta = H::metadata(cx);
         let measure = cx.measure;
+        if self.failed(meta) {
+            out.push(GroupSpec {
+                id: RETRY_GROUP,
+                kind: GroupKind::Row { wrap: false },
+                seat: Seat::First,
+                reachable: AxisMask::BOTH,
+                edge: [EdgeRule::Stop; 4],
+                extent: failure_overlay().action_frame_measured(measure).unwrap_or(Rect::FULL),
+                len: 1,
+                elem: ElemKind::Control,
+            });
+            return;
+        }
         let set = self.hero_set(meta);
         let widths = hero::hero_widths(
             cx.measure,
@@ -1302,6 +1330,7 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Focusable<H> for D
 
     fn group_of(&self, key: &u32, cx: &Cx<'_, H>) -> Option<GroupId> {
         let meta = H::metadata(cx);
+        if *key == RETRY_ELEM { return self.failed(meta).then_some(RETRY_GROUP); }
         let located = self.locate(*key, meta)?;
         self.valid(located, meta).then(|| located.group())
     }
@@ -1375,6 +1404,10 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Focusable<H> for D
     fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         let meta = H::metadata(cx);
         let measure = cx.measure;
+        if *key == RETRY_ELEM && self.failed(meta) {
+            let rect = failure_overlay().action_frame_measured(measure)?;
+            return Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(0) });
+        }
         let located = self.locate(*key, meta).filter(|l| self.valid(*l, meta))?;
         let d = self.detail(meta);
         let vertical = if at == At::Drawn {
@@ -1499,6 +1532,8 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Focusable<H> for D
 
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
         let meta = H::metadata(cx);
+        if self.failed(meta) { return FocusKey { elem: RETRY_ELEM, ..want }; }
+        if want.elem == RETRY_ELEM { return FocusKey { elem: hero::ELEM_PLAY, ..want }; }
         // Full-trailer mode narrows the hero row to its Play anchor, and this must be the
         // FIRST check in the function: the return_pending/restore_intent short-circuit below and
         // restore_focus() can each hand back a hero elem without knowing about full-trailer mode,
@@ -1583,6 +1618,7 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Focusable<H> for D
     }
 
     fn seat(&self, group: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<u32> {
+        if group == RETRY_GROUP { return FocusKey { entry: self.entry, elem: RETRY_ELEM }; }
         let measure = cx.measure;
         let meta = H::metadata(cx);
         let d = self.detail(meta);
@@ -2145,6 +2181,25 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Screen<H> for Deta
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
         let meta = H::metadata(f.cx);
         self.spot_facts = SpotFacts::of(self, meta);
+        if self.failed(meta) {
+            nj_gfx::gfx::frame_clear(theme::CLEAR_RGB.0, theme::CLEAR_RGB.1, theme::CLEAR_RGB.2);
+            let key = FocusKey { entry: self.entry, elem: RETRY_ELEM };
+            failure_overlay().focused(f.focus.current == Some(key))
+                .draw_measured(&Env::inert(), f.painter, f.measure);
+            if f.records_stops() {
+                if let Some(placed) = self.place(&key.elem, f, At::Drawn) {
+                    f.stop(f.painter, Stop {
+                        key,
+                        rect: placed.rect,
+                        rest_rect: placed.rest_rect,
+                        clip: placed.clip,
+                        hover: Hover::Focus,
+                        activate: Activate::Press,
+                    });
+                }
+            }
+            return;
+        }
         let measure = f.cx.measure;
         let _layout = self.pin_layout(meta, measure);
         let preview = crate::player::preview::view();
@@ -2599,6 +2654,10 @@ impl DetailScreen {
                 crate::ui::widgets::BadgeStyle::Filled,
                 measure,
             ) + theme::space::XS;
+        }
+        if let Some(range) = crate::ui::fmt::dynamic_range(d.hdr, d.dovi.present) {
+            x += crate::ui::widgets::keyline_chip(p, x, cy, range, theme::TEXT_SECONDARY, measure)
+                + theme::space::XS;
         }
         for (present, label) in [
             (!d.subs.is_empty(), nj_platform::i18n::msg::widgets_badge_cc()),
@@ -3263,12 +3322,10 @@ impl DetailScreen {
             }
             (DetailRefreshPhase::None, _) => {}
         }
-        if self.detail(meta).is_none() && meta.detail_request_status(self.sid, &self.rk) == Some(false) {
+        if self.failed(meta) {
             self.restore_intent = None;
             self.return_pending = false;
-            // Nothing draws without a detail but the hero, which is faded out once scrolled, and
-            // `reveal_focus` holds off without one: a body that kept its scroll through
-            // `restore_memory` would sit on the backdrop alone.
+            // The retry starts the ordinary loading hero at the top of the page.
             self.scroll_target = 0.0;
             return;
         }
@@ -3476,7 +3533,7 @@ impl DetailScreen {
             self.restore_intent = None;
             self.return_pending = false;
         }
-        if !loaded {
+        if !loaded && !self.failed(meta) {
             self.spin_ms = self.spin_phase.advance(t, &mut fx.present());
         }
         if moving || meta.season_loading() {
@@ -3835,6 +3892,13 @@ impl DetailScreen {
 
     fn activate<H: ContentLike + crate::screens::registry::MetadataLike>(&mut self, elem: u32, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
         let meta = H::metadata(cx);
+        if elem == RETRY_ELEM && self.failed(meta) {
+            fx.push(Fx::App(AppFx::Store(
+                StoreId::Metadata,
+                StoreCmd::Metadata(MetadataCmd::RequestDetail { sid: self.sid, rk: self.rk.clone() }),
+            )));
+            return;
+        }
         let local = self.locate(elem, meta).and_then(Located::local_key).unwrap_or(elem);
         match self.locate(elem, meta) {
             Some(Located::Hero(ctl)) => self.activate_hero(ctl, cx, fx, meta),

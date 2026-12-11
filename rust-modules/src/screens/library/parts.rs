@@ -220,6 +220,18 @@ impl GridPart {
         self.pop = (Some((elem, index)), spring);
     }
 
+    pub(super) fn release_focus(&mut self) {
+        self.release();
+        self.pop = (None, Spring::at(1.0));
+    }
+
+    pub(super) fn restore_focus(&mut self, index: usize) {
+        let Some(elem) = self.elem_at(index) else { return; };
+        if self.pop.0.is_some_and(|(old, _)| old != elem) { self.release(); }
+        self.let_gos.retain(|released| released.elem != elem);
+        self.pop = (Some((elem, index)), Spring::at(self.layout.style().focus_scale));
+    }
+
     fn release(&mut self) {
         if let Some((elem, index)) = self.pop.0 {
             self.let_gos.retain(|l| l.elem != elem);

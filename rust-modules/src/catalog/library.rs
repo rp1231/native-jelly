@@ -138,6 +138,16 @@ impl Client {
         self.get_json(&query.build())
     }
 
+    pub(crate) fn section_rail(&self, query: &SectionQuery<'_>, band: super::RailSort) -> Option<MediaContainer> {
+        if let Some(jf) = self.jf() {
+            return jf.section_rail(query, band);
+        }
+        if band != super::RailSort::Title { return None; }
+        let kind = query.filters.iter().find(|(key, _)| key == "type").and_then(|(_, value)| value.parse().ok());
+        let filters: Vec<_> = query.filters.iter().filter(|(key, _)| key != "type").cloned().collect();
+        self.section_directory(query.section_key, "firstCharacter", kind, &filters)
+    }
+
     /// GET /library/metadata/{rating_key} → the single item (`.metadata[0]`), or None.
     /// `includeChapters=1` / `includeMarkers=1` — PMS omits BOTH the `Chapter[]` and `Marker[]`
     /// arrays from the default response. Markers drive the in-player Skip Intro / Skip Credits

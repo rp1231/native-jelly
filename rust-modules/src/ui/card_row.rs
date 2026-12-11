@@ -966,8 +966,7 @@ pub(crate) fn focused_caption(m: &TileFacts<'_>, is_continue: bool) -> Option<st
 /// a stale past-end `viewOffset` on an item the server has not marked watched drew no mark at all.
 fn cw_caption(m: &TileFacts<'_>) -> Option<std::ffi::CString> {
     let is_episode = m.kind == TileKind::Episode;
-    let address = (is_episode && m.ep_index > 0)
-        .then(|| crate::ui::fmt::episode_address(i64::from(m.season_index), i64::from(m.ep_index)));
+    let address = cw_address(m);
     let s = if let Some(resume) = m.resume {
         let left = crate::ui::fmt::time_left(resume.left_ms);
         match address {
@@ -986,6 +985,90 @@ fn cw_caption(m: &TileFacts<'_>) -> Option<std::ffi::CString> {
         return None;
     };
     std::ffi::CString::new(s).ok()
+}
+
+/// **The one line a Continue Watching still wears**, as `(name, state)`: the name is the SHOW for
+/// an episode (the still is a frame of it, so nothing else on the tile says which show) and the
+/// item's own title otherwise; the state is the episode address and how much is left, or "New
+/// episode" for an episode not yet started. The name is server text and elides; the state is the
+/// app's own and keeps its width ([`draw_continue_still`]).
+pub(crate) fn continue_footer<'a>(m: &TileFacts<'a>) -> (&'a str, Option<String>) {
+    let is_episode = m.kind == TileKind::Episode;
+    let name = if is_episode && !m.show_title.is_empty() { m.show_title } else { m.title };
+    let state = match m.resume {
+        Some(resume) => Some(crate::ui::fmt::time_left(resume.left_ms)),
+        None if is_episode => Some(nj_platform::i18n::msg::widgets_card_new_episode().to_string()),
+        None => None,
+    };
+    let tail: Vec<String> = [cw_address(m), state].into_iter().flatten().collect();
+    (name, (!tail.is_empty()).then(|| tail.join(" \u{00b7} ")))
+}
+
+/// The episode address a Continue Watching line leads its state with: `S2 · E5`, for a numbered
+/// episode only.
+fn cw_address(m: &TileFacts<'_>) -> Option<String> {
+    (m.kind == TileKind::Episode && m.ep_index > 0)
+        .then(|| crate::ui::fmt::episode_address(i64::from(m.season_index), i64::from(m.ep_index)))
+}
+
+/// The inline resume meter on a Continue Watching still: its width and height. It stands at the
+/// end of the footer line rather than along the card's bottom edge (Plyn #1290), so the line and
+/// the progress read as one row.
+pub(crate) const CONTINUE_METER_W: f32 = 64.0;
+pub(crate) const CONTINUE_METER_H: f32 = 4.0;
+
+/// **A Continue Watching tile: a landscape still with its caption INSIDE the art** (Plyn #1290).
+/// One [`theme::size::CAPTION`] line on the scrim [`Art::Still`] already lays down: a play glyph
+/// while focused (OK plays), the [`continue_footer`] line, and an inline resume
+/// [`meter`](crate::ui::widgets::meter) at its end while the item is in progress. Nothing is drawn
+/// under the tile, which is why focus on this row opens no label band beneath the shelf. Insets,
+/// glyph box and baseline are the still label's own (`widgets::STILL_LINE_*`).
+pub(crate) fn draw_continue_still(
+    p: Painter,
+    rect: Rect,
+    scale: f32,
+    item: &TileFacts<'_>,
+    focused: bool,
+    measure: &dyn nj_machine::machine::Measure,
+) {
+    use crate::ui::widgets::{STILL_GLYPH_D, STILL_LINE_BOT, STILL_LINE_GAP, STILL_LINE_INSET};
+    draw_tile(p, Art::Still(Some(*item)), rect, scale, &RowStyle::EPISODE, None);
+
+    let sz = theme::size::CAPTION;
+    let (ct, cb) = nj_gfx::text::text_cap_band(sz, 0);
+    let y = rect.y + rect.h - STILL_LINE_BOT - cb;
+    let cy = y + (ct + cb) * 0.5;
+    let mut x = rect.x + STILL_LINE_INSET;
+    let mut right = rect.x + rect.w - STILL_LINE_INSET;
+    if focused {
+        crate::ui::icons::draw(p, crate::ui::icons::Icon::Play,
+            Rect::new(x, cy - STILL_GLYPH_D * 0.5, STILL_GLYPH_D, STILL_GLYPH_D), theme::TEXT_PRIMARY);
+        x += STILL_GLYPH_D + STILL_LINE_GAP;
+    }
+    if let Some(resume) = item.resume {
+        let meter = Rect::new(right - CONTINUE_METER_W, cy - CONTINUE_METER_H * 0.5,
+            CONTINUE_METER_W, CONTINUE_METER_H);
+        crate::ui::widgets::meter(p, meter, resume.frac, theme::RESUME_FILL, theme::RESUME_TRACK);
+        right = meter.x - STILL_LINE_GAP;
+    }
+    let budget = (right - x).max(0.0);
+    let (name, state) = continue_footer(item);
+    // The app-owned state keeps its width; the server's name gives way to it.
+    let line = match state {
+        Some(state) if name.is_empty() => measure.fit_line(&state, budget, sz, false),
+        Some(state) => {
+            let tail = format!(" \u{00b7} {state}");
+            let room = budget - measure.width_str(&tail, sz, false);
+            let name = if room > 0.0 {
+                measure.fit_line(name, room, sz, false).to_string_lossy().into_owned()
+            } else {
+                name.to_owned()
+            };
+            measure.fit_line(&format!("{name}{tail}"), budget, sz, false)
+        }
+        None => measure.fit_line(name, budget, sz, false),
+    };
+    p.text(line.as_ptr(), x, y, sz, theme::TEXT_PRIMARY, 0, 0);
 }
 
 // The under-tile metadata block's four metrics — the ONLY authority on its geometry, which
@@ -1463,6 +1546,58 @@ pub(crate) fn resume_bar(p: Painter, r: Rect, frac: f32, rad: f32) {
 // ---------------------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    /// Plyn #1290: a Continue Watching still names the show for an episode and the item itself
+    /// otherwise, then says where you are and how much is left.
+    #[test]
+    fn a_continue_still_footer_names_the_show_then_the_state() {
+        let _serial = nj_base::testlock::serial();
+        let _lang = nj_platform::i18n::language_on_this_thread_for_test(nj_platform::i18n::Preference::En);
+        let resume = Some(crate::ui::tile::Resume { frac: 0.5, left_ms: 25 * 60_000 });
+        let episode = |resume| TileFacts { kind: TileKind::Episode, title: "Pilot", show_title: "Laura",
+            season_index: 2, ep_index: 5, resume, ..Default::default() };
+        assert_eq!(super::continue_footer(&episode(resume)), ("Laura", Some("S2 · E5 · 25 min left".into())));
+        assert_eq!(super::continue_footer(&episode(None)), ("Laura", Some("S2 · E5 · New episode".into())));
+        let movie = TileFacts { title: "Movie", resume, ..Default::default() };
+        assert_eq!(super::continue_footer(&movie), ("Movie", Some("25 min left".into())));
+    }
+
+    /// Plyn #1290: the still's caption is ONE line inside its own art, and an item in progress
+    /// carries a resume meter on that line — nothing is drawn under the tile.
+    #[test]
+    fn a_continue_still_captions_inside_its_art_with_an_inline_resume_meter() {
+        let _serial = nj_base::testlock::serial();
+        let _lang = nj_platform::i18n::language_on_this_thread_for_test(nj_platform::i18n::Preference::En);
+        let rect = Rect::new(100.0, 200.0, 420.0, 236.0);
+        let facts = |resume| TileFacts { kind: TileKind::Episode, title: "Pilot", show_title: "Laura",
+            season_index: 2, ep_index: 5, resume, ..Default::default() };
+        let draw = |m: TileFacts<'_>, focused| crate::ui::draw_census::capture(|| {
+            super::draw_continue_still(crate::ui::Painter::recording(), rect, 1.0, &m, focused,
+                &crate::ui::fixture::FixtureMeasure);
+        });
+        const TEXT: u64 = 100;
+        let inside = |r: &Rect| r.y >= rect.y && r.y + r.h <= rect.y + rect.h + 0.5
+            && r.x >= rect.x && r.x + r.w <= rect.x + rect.w + 0.5;
+        // the meter: short, thin pieces in the lower half of the tile, never a full-width band
+        let meter = |ops: &[(u64, Rect)]| ops.iter()
+            .filter(|(tag, r)| *tag != TEXT && r.w < rect.w * 0.5 && r.h <= 8.0 && r.y > rect.cy())
+            .map(|(_, r)| *r).collect::<Vec<_>>();
+        for focused in [false, true] {
+            let started = draw(facts(Some(crate::ui::tile::Resume { frac: 0.5, left_ms: 25 * 60_000 })), focused);
+            let lines: Vec<Rect> = started.iter().filter(|(t, _)| *t == TEXT).map(|(_, r)| *r).collect();
+            assert_eq!(lines.len(), 1, "one footer line, focused {focused}: {started:?}");
+            assert!(inside(&lines[0]), "the line stands inside the art: {:?} in {rect:?}", lines[0]);
+            assert!(lines[0].y > rect.cy(), "on the still's bottom scrim: {:?}", lines[0]);
+            let bar = meter(&started);
+            assert!(!bar.is_empty(), "an item in progress meters its resume point: {started:?}");
+            assert!(bar.iter().all(|r| inside(r) && r.x >= lines[0].x + lines[0].w),
+                "the meter ends the line, inside the art: {bar:?} after {:?}", lines[0]);
+            let unstarted = draw(facts(None), focused);
+            assert!(meter(&unstarted).is_empty(), "nothing to meter before the item starts");
+            assert!(unstarted.iter().all(|(_, r)| r.y + r.h <= rect.y + rect.h + theme::CARD_SHADOW_BLUR
+                + theme::CARD_SHADOW_DY + 1.0), "nothing is drawn under the tile: {unstarted:?}");
+        }
+    }
+
     #[test]
     fn continue_watching_episode_captions_keep_the_address_and_time_visible_in_every_language() {
         use nj_machine::machine::Measure;

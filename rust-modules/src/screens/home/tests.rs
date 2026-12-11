@@ -588,7 +588,7 @@ fn drawn_card_geometry_includes_press_but_its_rest_anchor_does_not() {
     let _guard = nj_base::testlock::serial();
     let mut state = crate::catalog_fetch::PmsState::default();
     let adapter = std::sync::Arc::new(crate::catalog_fetch::PmsAdapter::default());
-    crate::catalog_fetch::seed_for_test(&mut state, &adapter, 3, crate::catalog_fetch::HubState::Ready);
+    crate::catalog_fetch::seed_grid_for_test(&mut state, &adapter, 1, 3);
     let snapshot = crate::catalog_fetch::hubs_snapshot(&state);
     let mut s = screen(snapshot.view());
     s.snap.jump(1.0);
@@ -3292,6 +3292,69 @@ fn continue_watching_uses_jellyfin_episode_numbers_and_resume_metadata() {
         resume_ms: 20 * 60_000, ..Default::default() };
     assert_eq!(caption(&movie), "25 min left");
     assert!(card_row::focused_caption(&tile_facts::of(&PmsMovie::default()), true).is_none());
+}
+
+/// A Continue Watching row above one poster shelf, the shape every Home with something in
+/// progress has.
+fn continue_above_posters(state: &mut crate::catalog_fetch::PmsState) -> crate::catalog_fetch::HubsSnapshot {
+    let adapter = Arc::new(crate::catalog_fetch::PmsAdapter::default());
+    crate::catalog_fetch::seed_named_hubs_for_test(state, &adapter, 4, &[
+        ("home.continue", "", "Continue Watching"),
+        ("test.row.1", "/hubs/added", "Recently Added"),
+    ]);
+    crate::catalog_fetch::hubs_snapshot(state)
+}
+
+/// Plyn #1290: Continue Watching is a row of landscape stills (the episode strip's 420x236 cell),
+/// while every other shelf keeps its portrait posters.
+#[test]
+fn continue_watching_is_a_row_of_landscape_stills() {
+    let _guard = nj_base::testlock::serial();
+    let mut state = crate::catalog_fetch::PmsState::default();
+    let snapshot = continue_above_posters(&mut state);
+    let mut s = screen(snapshot.view());
+    s.snap.jump(1.0);
+    s.snap_target = 1.0;
+    s.layout_grid();
+    assert_eq!(s.rows[0].identity, HomeHubIdentity::ContinueWatching);
+    // Focus a card that is neither measured tile, so both stand at their resting size.
+    let focus = FocusKey { entry: s.entry, elem: s.rows[1].elems[0] };
+    let context = cx(snapshot.view(), Some(focus));
+    let rect = |elem: u32| Focusable::<TestHost>::place(&s, &elem, &context, At::SpringTarget).unwrap().rect;
+    let still = rect(s.rows[0].elems[1]);
+    assert_eq!((still.w, still.h), (420.0, 236.0), "a Continue Watching tile is a landscape still");
+    let poster = rect(s.rows[1].elems[1]);
+    assert_eq!((poster.w, poster.h), (CARD_W, CARD_H), "a poster shelf keeps its portrait cards");
+}
+
+/// Plyn #1290: a still carries its caption inside its art, so focusing it opens no label band
+/// beneath the shelf and the shelf under it does not move — neither where focus will rest nor
+/// where the grid draws it once the focus has settled.
+#[test]
+fn focusing_continue_watching_opens_no_band_beneath_its_shelf() {
+    let _guard = nj_base::testlock::serial();
+    let mut state = crate::catalog_fetch::PmsState::default();
+    let snapshot = continue_above_posters(&mut state);
+    let view = snapshot.view();
+    let mut s = screen(view);
+    s.snap.jump(1.0);
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let still = FocusKey { entry: s.entry, elem: s.rows[0].elems[0] };
+    let poster = FocusKey { entry: s.entry, elem: s.rows[1].elems[0] };
+    let below = s.rows[1].elems[1];
+    let target_y = |s: &HomeScreen, focus| {
+        Focusable::<TestHost>::place(s, &below, &cx(view, Some(focus)), At::SpringTarget).unwrap().rect.y
+    };
+    assert_eq!(target_y(&s, still), target_y(&s, poster),
+        "focus on a still must not push the next shelf down by a label band");
+
+    let gap = |s: &HomeScreen| s.grid.shelves[1].base_y - s.grid.shelves[0].base_y;
+    let resting = gap(&s);
+    for _ in 0..120 {
+        s.update_grid(view, &cx(view, Some(still)), 0.016);
+    }
+    assert_eq!(gap(&s), resting, "a settled focus on a still opens no band under its shelf");
 }
 
 /// **The pointer moves Home by its edges, never by a hover.** A wheel (the edge glide, fractional,

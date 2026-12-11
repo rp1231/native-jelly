@@ -477,13 +477,12 @@ pub fn page_dir(sym: c_uint, wcode: c_uint) -> Option<c_int> {
 /// exact duplication [`page_dir`] was written to end. A number key is also, unlike a
 /// colour button, a key this app really does bind, so calling it bound is honest.
 pub fn is_bound(sym: c_uint, wcode: c_uint) -> bool {
+    is_remote_bound(sym, wcode) || nj_platform::labcfg::is_trigger_key(sym, wcode)
+}
+
+/// Binding lookup without the loop-owned lab shortcut.
+pub(crate) fn is_remote_bound(sym: c_uint, wcode: c_uint) -> bool {
     classify(sym, wcode) != Key::Other
-        // A LAB build binds one more key — the diagnostics trigger, which is configuration rather
-        // than a constant (`nj_platform::labcfg::config`). It has to be here or pressing it would also wake
-        // the player HUD and abort an armed click, which is precisely the effect this predicate
-        // exists to withhold from keys the app does not act on. Always `false` in every other
-        // build, at compile time.
-        || nj_platform::labcfg::is_trigger_key(sym, wcode)
         || page_dir(sym, wcode).is_some()
         || sym == SDLK_BACKSPACE
         || sym == SDLK_CLEAR

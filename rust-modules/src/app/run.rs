@@ -317,6 +317,12 @@ fn clock_and_press(app: &mut App, fr: &mut Frame) {
     // stamp `dt` so a spring's velocity can be judged as travel-this-frame rather than as
     // a bare units-per-second. The decision itself is taken just above `glViewport`.
     nj_machine::idle::frame_begin(fr.dt);
+    if app.pages.top_arg().is_some_and(super::bridge::Bridge::draws_chrome_for) {
+        let reading = if controlled_replay(app) { None } else { crate::ui::fmt::unix_now_s() };
+        if app.bridge.publish_wall_clock(reading) {
+            nj_machine::idle::invalidate();
+        }
+    }
     // Is a page capture still in flight on the GPU, and is recorded text still warming? Latched
     // once, before the springs step, so the held appear spring and the present gate below read
     // the same answer — and, being the machine's speed rather than the inputs, recorded or
@@ -648,11 +654,12 @@ unsafe fn ingress_token(app: &mut App, fr: &mut Frame, token: &str) -> bool {
     }
     // Keys and clicks use SDL's existing synthesis while coexistence lasts. Consume those
     // before a following direct text token, rather than moving all text ahead of all keys.
-    if super::bridge::text_field_owns_input(&app.pages) { drain_sdl(app, fr); }
-    if super::bridge::text_field_owns_input(&app.pages) {
-        if let Some(text) = token.strip_prefix("txt:") {
-            ingest_text(app, &text.replace('+', " "), crate::textinput::available(),
-                nj_machine::machine::Source::RemoteFifo);
+    let search = super::bridge::search_owns_input(&app.pages);
+    if search { drain_sdl(app, fr); }
+    if let Some(text) = token.strip_prefix("txt:") {
+        if !search && super::bridge::text_field_owns_input(&app.pages) { drain_sdl(app, fr); }
+        if super::bridge::text_field_owns_input(&app.pages) {
+            ingest_text(app, &text.replace('+', " "), nj_machine::machine::Source::RemoteFifo);
             return true;
         }
     }
@@ -680,8 +687,10 @@ pub(crate) fn pin_headless_hud(app: &mut App, now: u32, tab: Option<i32>) {
     }
 }
 
-fn ingest_text(app: &mut App, text: &str, panel: bool, source: nj_machine::machine::Source) {
+fn ingest_text(app: &mut App, text: &str, source: nj_machine::machine::Source) {
     if text.is_empty() { return; }
+    // Search alone adopts a keyboard that the platform opened without a matching request.
+    let panel = super::bridge::search_owns_input(&app.pages) && crate::textinput::available();
     let at = nj_machine::machine::Tick { ms: clock::now(), dt_us: 0 };
     app.rec.input(super::recorder::enc_text(text, panel, at, source));
     app.inputs.extend(text_inputs(text, panel, at, source));
@@ -929,6 +938,10 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // only the fresh presses would leave a dipped control committing a second later
         // at `press::MAX_HOLD_MS` instead of on the button coming up.
         let tree_owns_key = super::bridge::owns_input(&app.pages);
+        if key == Key::PointerHidden {
+            app.ptr.edge.stop();
+            return;
+        }
         // `clock::now()`, not `fr.now`: INGEST runs before the frame stamps its own time
         // (see `run`'s phase order), so `fr.now` is still 0 here — the same reason the
         // ladder below reaches for the clock to fill `app.last_input`. `dt_us` is 0
@@ -983,20 +996,29 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         }
         // From here down this IS a fresh press, whatever the driver stamped on it.
         app.last_input = clock::now();
-        begin_fresh_press(&mut app.player.session, 
+        let ordered_player_key = tree_owns_key && !app.pages.surface_up()
+            && matches!(app.route(), AppArg::Player) && !nj_platform::labcfg::is_trigger_key(sym, wcode);
+        let hud = if ordered_player_key {
+            None
+        } else {
+            super::bridge::player_mut(&mut app.pages).map(|player| &mut player.hud)
+        };
+        begin_fresh_press(&mut app.player.session,
             key,
             sym,
             wcode,
             app.last_input,
             &mut app.down_sym,
-            super::bridge::player_mut(&mut app.pages).map(|player| &mut player.hud),
+            hud,
             &mut app.ptr,
             &mut app.ok_armed,
             &mut app.input.press,
         );
         // `note_fresh_press` may have extended the auto-hide deadline; publish it once, here.
-        if let Some(player) = super::bridge::player_mut(&mut app.pages) {
-            player.publish();
+        if !ordered_player_key {
+            if let Some(player) = super::bridge::player_mut(&mut app.pages) {
+                player.publish();
+            }
         }
 
         // LAB BUILDS ONLY, and above every arm below including the modals: the
@@ -1043,6 +1065,8 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // it. Nothing is stranded by going to the television's Home — the question is
         // neither answered nor dismissed, and selecting the tile again comes back to it.
         if tree_owns_key {
+            // Ingress has already identified this as a fresh edge.
+            let state = if ordered_player_key { state & !0x100 } else { state };
             app.inputs.push(super::bridge::key_input(sym, wcode, state, tree_tick, nj_machine::machine::Source::Sdl));
             return;
         }
@@ -1079,50 +1103,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // nine tests carry a route term as well as a key one (this first arm, Stop, the
         // player's LEFT/RIGHT and the Library pager), so the order is behaviour too.
         //
-        // The plain syms only (`alt: false`) — the alternate D-pad codes reach no arm
-        // that navigates a non-player screen. See `Key::Left`, which carries that
-        // asymmetry between this test and the player's scrub arm below.
-        if !matches!(app.route(), AppArg::Player)
-            && matches!(
-                key,
-                Key::Up
-                    | Key::Down
-                    | Key::Left { alt: false }
-                    | Key::Right { alt: false }
-            )
-        {
-            // Every non-player route reaching this far down the ladder is an OWNED page
-            // (Home/Library/Search included, since the Search cutover), and an owned page's
-            // directions are taken by `tree_owns_key`'s arm well above this chain — this branch
-            // is reached by nothing and does nothing (`key_move_focus`, the function that used
-            // to live here, was itself already an unconditional no-op and is retired). The
-            // condition stays so this arm keeps its PRECEDENCE over `wcode == WCODE_POINTER_HIDDEN`
-            // below for the documented direction+wcode-hidden combination noted there; removing
-            // the branch instead of its body would let that combination fall through to it.
-        } else if wcode == WCODE_POINTER_HIDDEN {
-            // LG pointer auto-hidden: nothing else to do, but a hidden pointer resting at an
-            // edge no longer scrolls the page (`input::EdgeScroll`).
-            app.ptr.edge.stop();
-            //
-            // THE RAW `wcode`, not `Key::PointerHidden`, and this is the one arm in the
-            // ladder that cannot use the classified value. Its precedence here is
-            // ROUTE-DEPENDENT: the nav arm above it is `!Player && <direction>`, so for
-            // an event carrying BOTH a direction sym and this wcode, Home moves focus
-            // (the nav arm wins, being higher) while the player swallows it (the nav arm
-            // is skipped, and this one catches it before the scrub arm below).
-            //
-            // `classify` is a pure function of the pair and cannot express that — it has
-            // one linear order and no route. Ordering it directions-first reproduces
-            // Home and makes the player SEEK on a pointer notification; ordering it
-            // pointer-first reproduces the player and freezes Home's navigation. So the
-            // classifier keeps directions first (Home correct) and the raw test stays
-            // here, at the position that was always the player's answer.
-            //
-            // Whether any real event carries that pair is unrecorded: nothing in the
-            // tree names the sym beside wcode 0x1e4, `remote_token_key` never emits it,
-            // and the simulator cannot produce one — so `tools/keytable.py` is blind to
-            // this by construction. Settling it needs a `key` line off the television.
-        } else if matches!(key, Key::Ok) {
+        if matches!(key, Key::Ok) {
             key_ok(&mut app.player.session,
                 &mut app.adapters.player,
                 app.last_input,
@@ -1183,7 +1164,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
     } else if et == SDL_MOUSEMOTION {
         app.last_input = clock::now();
         app.ptr.last_motion = app.last_input;
-        app.ptr.cur_hidden = false;
+        app.ptr.note_cursor_motion();
         let (mx, my) = ptr_xy(&app.ev);
         if app.boot_initial.is_none() {
             app.rec.input(super::recorder::enc_pointer("pointer", mx as i32, my as i32));
@@ -1219,7 +1200,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             return;
         }
         if app.ptr.dpad_mode {
-            if app.ptr.mot_accum < 120.0 {
+            if app.ptr.mot_accum < DPAD_MOTION_GATE {
                 return;
             }
             app.ptr.dpad_mode = false;
@@ -1252,6 +1233,13 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // by `owns_input()` above.
     } else if et == SDL_MOUSEBUTTONDOWN {
         app.last_input = clock::now();
+        let (x, y) = ptr_xy(&app.ev);
+        let on_control = app.pages.input.hit.top_at(x, y).is_some();
+        if app.ptr.click_is_ok(on_control, cursor_is_transparent()) {
+            app.ptr.ok_from_click = true;
+            remote_synth_key_edge(SDLK_RETURN, 0, true);
+            return;
+        }
         {
             let (cx, cy) = ptr_xy(&app.ev);
             if app.boot_initial.is_none() {
@@ -1329,6 +1317,10 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // `owns_input()`'s click arm above and never reaches this chain.
     } else if et == SDL_MOUSEBUTTONUP {
         app.last_input = clock::now();
+        if std::mem::take(&mut app.ptr.ok_from_click) {
+            remote_synth_key_edge(SDLK_RETURN, 0, false);
+            return;
+        }
         {
             let (cx, cy) = ptr_xy(&app.ev);
             if app.boot_initial.is_none() {
@@ -1414,22 +1406,11 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             // already took every wheel tick on this route and returned.
         }
     } else if et == SDL_TEXTINPUT {
-        // The television's own keyboard committing text. Route-UNCONDITIONAL, and
-        // `textinput::on_event` queues unconditionally too — it does NOT check
-        // whether we asked for the panel, deliberately. This is the raw platform
-        // seam: SDL delivered a character because SDL believes text input is on, and
-        // discarding it against our own flag would silently eat REAL typing the first
-        // time the two disagree (a panel dismissed from outside the app, or any
-        // future caller that enables text events another way). Dropping input is the
-        // worse failure, so instead both leaks are closed downstream, where they can
-        // be closed completely: `textinput::start` clears the queue, so nothing typed
-        // before the field opened can arrive in it, and `MAX_PENDING` bounds a queue
-        // nobody drains. Gating here would also be a second, weaker copy of a rule
-        // that lives in one place — and it would flip a frame away from the field's
-        // own edit state, because the route changes at the fade floor.
+        // A platform commit goes to the keyboard owner. Search can also adopt the panel.
+        // The legacy queue is bounded and cleared when a keyboard session starts.
         if super::bridge::text_field_owns_input(&app.pages) {
             let text = crate::textinput::decode(&app.ev);
-            ingest_text(app, &text, crate::textinput::available(), nj_machine::machine::Source::Sdl);
+            ingest_text(app, &text, nj_machine::machine::Source::Sdl);
         } else {
             crate::textinput::on_event(&app.ev);
         }
@@ -2989,7 +2970,11 @@ unsafe fn replay_inject(app: &mut App, fr: &mut Frame, v: &serde_json::Value) {
             if !super::bridge::text_field_owns_input(&app.pages) {
                 log("replay: text has no owned text-field recipient");
             } else if let Some(events) = super::recorder::dec_text(v) {
-                app.inputs.extend(events);
+                let search = super::bridge::search_owns_input(&app.pages);
+                // Older recordings may attach the Search adoption edge to other fields.
+                app.inputs.extend(events.into_iter().filter(|event| {
+                    search || !matches!(event.kind, nj_machine::machine::InputKind::SystemKeyboard(true))
+                }));
                 nj_machine::idle::invalidate();
             } else { log("replay: malformed text input"); }
         }
@@ -3023,7 +3008,7 @@ unsafe fn controlled_key_input(app: &mut App, event: nj_machine::machine::InputE
     if matches!(event.kind, InputKind::Pointer{..}|InputKind::Click{..}|InputKind::Drag{..}) {
         app.last_input=event.at.ms;
         app.ptr.last_motion=event.at.ms;
-        app.ptr.cur_hidden=false;
+        app.ptr.note_cursor_motion();
         if matches!(event.kind,InputKind::Click{..}) { app.ptr.button_down=true; }
         nj_machine::idle::invalidate();
         app.inputs.push(event);
@@ -3413,6 +3398,50 @@ mod lifecycle_regression_tests {
             },
             vec![],
         );
+    }
+
+    #[test]
+    fn magic_remote_back_tolerates_motion_and_pointer_hide_in_the_same_sdl_batch() {
+        use crate::ui::consts::{WCODE_BACK, WCODE_POINTER_HIDDEN};
+        let _serial = nj_base::testlock::serial();
+        let mut app = app();
+        super::super::bridge::show_page(&mut app.pages, AppArg::Player);
+        frame(&mut app, 16);
+        super::super::bridge::player_mut(&mut app.pages).unwrap().hud.until = 5_000;
+        let mut fr = Frame::begin(&app.player.session, app.bridge.metadata_view());
+        let motion = |app: &mut App, fr: &mut Frame, x: i32| {
+            app.ev[20..24].copy_from_slice(&x.to_ne_bytes());
+            app.ev[24..28].copy_from_slice(&400i32.to_ne_bytes());
+            event(app, fr, SDL_MOUSEMOTION);
+        };
+        let back = |app: &mut App, fr: &mut Frame| {
+            app.ev = encode_key(0, WCODE_BACK, true);
+            event(app, fr, SDL_KEYDOWN);
+            app.ev = encode_key(0, WCODE_BACK, false);
+            event(app, fr, SDL_KEYUP);
+        };
+
+        motion(&mut app, &mut fr, 500);
+        back(&mut app, &mut fr);
+        motion(&mut app, &mut fr, 502);
+        app.ev = encode_key(0, WCODE_POINTER_HIDDEN, true);
+        event(&mut app, &mut fr, SDL_KEYDOWN);
+        let inputs = std::mem::take(&mut app.inputs);
+        super::super::bridge::frame(
+            &mut app.pages, &mut app.bridge, nj_machine::machine::Tick { ms: 32, dt_us: 16_000 }, inputs,
+        );
+        content_requests(&mut app, &fr);
+        assert!(app.ptr.cur_hidden);
+        assert!(app.ptr.click_is_ok(true, true));
+        assert!(super::super::bridge::player(&app.pages).unwrap().hud.dismissed);
+
+        motion(&mut app, &mut fr, 499);
+        back(&mut app, &mut fr);
+        let inputs = std::mem::take(&mut app.inputs);
+        super::super::bridge::frame(
+            &mut app.pages, &mut app.bridge, nj_machine::machine::Tick { ms: 48, dt_us: 16_000 }, inputs,
+        );
+        assert_eq!(app.bridge.take_player_reqs(), [crate::screens::registry::PlayerReq::Exit]);
     }
 
     fn event(app: &mut App, fr: &mut Frame, et: u32) {

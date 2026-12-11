@@ -1648,6 +1648,7 @@ pub(crate) struct Playbar {
     /// A Live TV channel ([`crate::route::is_live`]): no duration and nothing to seek, so the bar
     /// stands full at the live edge and the clocks give way to a LIVE label.
     pub(crate) live_edge: bool,
+    pub(crate) finish_unix_s: Option<i64>,
 }
 
 impl Playbar {
@@ -1682,13 +1683,21 @@ impl Playbar {
         // Gated on `busy`, not on `loading()`: with `loading()` the transport lit the same spinner
         // the centred read-out was already showing, for the whole of every load AND every seek.
         let paused = crate::player::TX.paused.load(Relaxed);
+        let dur_ns = crate::player::duration_ns();
+        let live_edge = crate::route::is_live(ps);
+        let finish_unix_s = if live_edge {
+            None
+        } else {
+            crate::ui::fmt::unix_now_s().and_then(|now| crate::ui::fmt::finish_unix_s(now, dispos, dur_ns))
+        };
         Self {
             pos_ns: dispos,
-            dur_ns: crate::player::duration_ns(),
+            dur_ns,
             knob,
             mark: transport_mark(paused, busy, scrub >= 0, dispos, livepos, since_play_ms),
             now,
-            live_edge: crate::route::is_live(ps),
+            live_edge,
+            finish_unix_s,
         }
     }
 }
@@ -1783,7 +1792,11 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn nj_machine::m
             measure,
         )
     };
-    let rem = fmt_time(dur - dispos, true);
+    let remaining = fmt_time(dur - dispos, true);
+    let rem = bar.finish_unix_s.map_or_else(|| remaining.clone(), |finish| {
+        let time = crate::ui::fmt::time_of_day(finish, crate::ui::fmt::local_offset_s(finish));
+        nj_platform::i18n::msg::widgets_player_remaining_and_finish(&remaining, &time)
+    });
     // MEASURE the label, never estimate it. `chars * CAPTION * 0.52` was an Arial-calibrated
     // constant guarding a real behaviour — the remaining clock hides before the moving elapsed
     // clock can reach it — and it only ever worked because it over-estimated: under Arial it

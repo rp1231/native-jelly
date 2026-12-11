@@ -106,6 +106,15 @@ impl Rect {
             h,
         )
     }
+    /// The centred rectangle for the whole source, at its original aspect ratio.
+    pub fn contain(&self, tw: f32, th: f32) -> Rect {
+        if tw <= 0.0 || th <= 0.0 {
+            return *self;
+        }
+        let scale = (self.w / tw).min(self.h / th);
+        let (w, h) = (tw * scale, th * scale);
+        Rect::new(self.cx() - w * 0.5, self.cy() - h * 0.5, w, h)
+    }
     /// The UV window `(u0, v0, su, sv)` of a `tw × th` source that COVERS this rect with its aspect
     /// preserved — [`cover`](Self::cover) expressed as a crop of the texture instead of an overflow
     /// of the quad. That is the form a CLIPPED picture needs: a card's rounded rect or a headshot's

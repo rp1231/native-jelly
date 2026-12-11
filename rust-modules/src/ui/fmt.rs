@@ -83,6 +83,37 @@ pub(crate) fn time_of_day(unix_s: i64, offset_s: i64) -> String {
     format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
 }
 
+/// Names the dynamic range carried by the selected video. SDR needs no badge.
+pub(crate) fn dynamic_range(hdr: bool, dolby_vision: bool) -> Option<&'static str> {
+    match (hdr, dolby_vision) {
+        (_, true) => Some("Dolby Vision"),
+        (true, false) => Some("HDR"),
+        (false, false) => None,
+    }
+}
+
+pub(crate) fn unix_now_s() -> Option<i64> {
+    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(elapsed.as_secs()).ok()
+}
+
+pub(crate) fn finish_unix_s(now_s: i64, pos_ns: i64, dur_ns: i64) -> Option<i64> {
+    let left = dur_ns.saturating_sub(pos_ns.max(0));
+    if left <= 0 {
+        return None;
+    }
+    let seconds = left / 1_000_000_000 + i64::from(left % 1_000_000_000 != 0);
+    now_s.checked_add(seconds)
+}
+
+#[cfg(test)]
+#[test]
+fn finish_clock_requires_remaining_media_and_rounds_up_partial_seconds() {
+    assert_eq!(finish_unix_s(86_390, 55_000_000_000, 66_500_000_000), Some(86_402));
+    assert_eq!(finish_unix_s(86_390, 0, 0), None);
+    assert_eq!(finish_unix_s(86_390, 10_000_000_000, 10_000_000_000), None);
+}
+
 /// Playback clock — "1:23:45" past the hour, else "3:45" (scrubber clocks, chapter stamps).
 pub(crate) fn clock(ms: i64) -> String {
     let s = (ms / 1000).max(0);
@@ -209,6 +240,16 @@ pub(crate) fn resolution(res: &str, width: i64, height: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::resolution;
+
+    /// Plyn #1348: Detail names the file's dynamic range beside its resolution; Dolby Vision
+    /// outranks the HDR base layer it carries, and SDR needs no chip.
+    #[test]
+    fn the_dynamic_range_chip_names_dolby_vision_over_hdr_and_nothing_for_sdr() {
+        assert_eq!(super::dynamic_range(false, false), None);
+        assert_eq!(super::dynamic_range(true, false), Some("HDR"));
+        assert_eq!(super::dynamic_range(true, true), Some("Dolby Vision"));
+        assert_eq!(super::dynamic_range(false, true), Some("Dolby Vision"));
+    }
 
     /// A time of day is the local wall clock: the offset applies, and it wraps past midnight.
     #[test]

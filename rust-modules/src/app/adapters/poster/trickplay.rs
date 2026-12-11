@@ -445,7 +445,7 @@ mod tests {
         ] {
             {
                 let mut g = source::store();
-                g.slots = [source::Pslot::ZERO; source::PT_CAP];
+                g.slots = [const { source::Pslot::ZERO }; source::PT_CAP];
                 g.slots[0] = source::Pslot {
                     srv: sid,
                     state,
@@ -464,7 +464,7 @@ mod tests {
                 "a delayed worker owns an obsolete generation"
             );
         }
-        source::store().slots = [source::Pslot::ZERO; source::PT_CAP];
+        source::store().slots = [const { source::Pslot::ZERO }; source::PT_CAP];
         source::reset_key_memo();
     }
 }

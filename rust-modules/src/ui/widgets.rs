@@ -5471,8 +5471,18 @@ const TAB_GAP: f32 = 16.0;
 /// How wide the pill strip may grow before it starts scrolling. The row stays CENTERED, but it
 /// must never reach the profile chip (a focus stop of its own at `MARGIN_X`), so the viewport is
 /// the screen less a symmetric chip-clearing margin, less the track's own inset on both ends.
-const TAB_SIDE_CLEAR: f32 = CHIP_FRAME.x + CHIP_D + theme::space::MD;
+const TOP_BAR_CLOCK_W: f32 = 104.0;
+const TAB_CHIP_CLEAR: f32 = CHIP_FRAME.x + CHIP_D + theme::space::MD;
+const TAB_CLOCK_CLEAR: f32 = crate::ui::consts::MARGIN_X + TOP_BAR_CLOCK_W + theme::space::MD;
+const TAB_SIDE_CLEAR: f32 = if TAB_CLOCK_CLEAR > TAB_CHIP_CLEAR { TAB_CLOCK_CLEAR } else { TAB_CHIP_CLEAR };
 const TAB_VIEW_MAX: f32 = crate::ui::consts::SCR_W - 2.0 * (TAB_SIDE_CLEAR + TAB_TRACK_PAD);
+
+pub(crate) fn draw_top_bar_clock(p: Painter, text: &std::ffi::CStr) {
+    let right = crate::ui::consts::SCR_W - crate::ui::consts::MARGIN_X;
+    let rect = Rect::new(right - TOP_BAR_CLOCK_W, TOP_BAR_Y, TOP_BAR_CLOCK_W, TAB_PILL_H);
+    Label::new(text.as_ptr(), theme::size::BODY, theme::TEXT_SECONDARY)
+        .h(HAlign::Right).v(VAlign::Middle).draw(p, rect);
+}
 /// **The shared top bar's outermost drawn chrome, for the overscan audit**
 /// ([`crate::ui::consts::SAFE`]) — the band all top-level tabs wear, i.e. the
 /// "main page" LG's checklist item #2 is about.
