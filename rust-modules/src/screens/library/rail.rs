@@ -22,6 +22,8 @@ pub(super) struct RailPart {
     alpha: Spring,
 }
 
+const BAND_TRACK_W: f32 = 112.0;
+
 impl RailPart {
     pub(super) const SHAPE: &'static str = "LibraryRail{group:u32,elems:[u32],labels:[str],starts:[u32],rect:{x:f32,y:f32,w:f32,h:f32},scroll:Spring{pos:f32,vel:f32},scroll_target:f32,alpha:Spring{pos:f32,vel:f32}}";
 
@@ -54,13 +56,19 @@ impl RailPart {
         self.elems.clear(); self.labels.clear(); self.starts.clear();
         if view.total() <= 0 || !view.rail_available() { self.clear_projection(); return; }
         let section = LibrarySectionIdentity { sid: id.sid, key: id.section };
+        let banded = view.sorts().get(view.sort_index()).is_some_and(|sort| sort.key != "titleSort");
+        let mut seen = std::collections::HashMap::new();
         for (index, (label, _)) in view.letters().iter().take(MAX_LETTERS).enumerate() {
+            let occurrence = seen.entry(label).or_insert(0);
+            let identity = if *occurrence == 0 { label.clone() } else { format!("{label}\0{occurrence}") };
+            *occurrence += 1;
             self.starts.push(view.letter_start(index));
-            self.elems.push(keys.register(LibraryIdentity::Rail { section: section.clone(), label: label.clone() }, self.group, index));
+            self.elems.push(keys.register(LibraryIdentity::Rail { section: section.clone(), label: identity }, self.group, index));
             self.labels.push(CString::new(label.as_str()).unwrap_or_default());
         }
         let (y, cx, height, max) = rail_geom(self.elems.len());
-        self.rect = Rect::new(cx - RAIL_TRACK_W * 0.5, y, RAIL_TRACK_W, height);
+        self.rect = Rect::new(cx - RAIL_TRACK_W * 0.5, y,
+            if banded { BAND_TRACK_W } else { RAIL_TRACK_W }, height);
         self.scroll_target = self.scroll_target.clamp(0.0, max);
     }
 
@@ -103,7 +111,7 @@ impl RailPart {
             At::Drawn => self.scroll.pos,
             At::SpringTarget => rail_scroll_target(self.scroll.pos, index, self.elems.len()),
         };
-        Rect::new(self.rect.x, self.rect.y + index as f32 * RAIL_PITCH - scroll, RAIL_TRACK_W, RAIL_PITCH)
+        Rect::new(self.rect.x, self.rect.y + index as f32 * RAIL_PITCH - scroll, self.rect.w, RAIL_PITCH)
     }
 
     fn letter_alpha(&self, index: usize) -> f32 {
@@ -141,7 +149,7 @@ impl RailPart {
             let slot = self.slot(index, At::Drawn);
             let focused = f.focus.current == Some(FocusKey { entry: self.entry, elem: self.elems[index] });
             let ink = if focused {
-                let disc = Rect::new(slot.cx() - 19.0, slot.cy() - 19.0, 38.0, 38.0);
+                let disc = Rect::new(slot.x + 3.0, slot.cy() - 19.0, slot.w - 6.0, 38.0);
                 q.rect(disc, 19.0, crate::ui::ACCENT, crate::ui::ACCENT, 0.0);
                 crate::ui::ACCENT_INK
             } else if current == Some(index) { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };

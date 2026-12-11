@@ -532,11 +532,13 @@ struct SecState {
     listing_stale: bool,
 }
 
-/// The filters a set of letter counts was asked under.
+/// The listing query a rail's band counts describe.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LettersKey {
     unwatched: bool,
     genre: Option<String>,
+    // Ascending Title is the fixture and primary-library default.
+    order: Option<(String, bool)>,
 }
 
 /// A section's items, CHUNKED BY PAGE (restructure phase 4, the O(result) rule of spec §5.2 —
@@ -685,17 +687,33 @@ impl SecState {
         self.listing_stale = false;
     }
 
-    /// The filters as applied now: a type the filters do not apply to lists unfiltered.
+    fn rail_sort(&self) -> Option<crate::catalog::RailSort> {
+        let sort = self.sorts.get(self.sort_idx).map(|sort| sort.key.as_str()).unwrap_or(
+            match self.library_type {
+                LibraryType::Seasons => "seasonOrder",
+                LibraryType::Episodes => "showOrder",
+                _ => "titleSort",
+            });
+        crate::catalog::RailSort::of(sort, self.sort_desc)
+    }
+
+    /// The order and filters as applied now: a type the filters do not apply to lists unfiltered.
     fn letters_key(&self) -> LettersKey {
-        if !self.library_type.filters() {
-            return LettersKey::default();
+        let order = self.sorts.get(self.sort_idx).and_then(|sort| {
+            (sort.key != "titleSort" || self.sort_desc).then(|| (sort.key.clone(), self.sort_desc))
+        });
+        LettersKey {
+            unwatched: self.library_type.filters() && self.unwatched,
+            genre: self.genre.as_ref().filter(|_| self.library_type.filters()).map(|g| g.id.clone()),
+            order,
         }
-        LettersKey { unwatched: self.unwatched, genre: self.genre.as_ref().map(|g| g.id.clone()) }
     }
 
     /// The letters, only while they describe the listing on screen.
     fn live_letters(&self) -> Arc<Vec<(String, i64)>> {
-        if self.letters_for == self.letters_key() { self.letters.clone() } else { Arc::default() }
+        if self.rail_sort().is_some() && self.letters_for == self.letters_key() {
+            self.letters.clone()
+        } else { Arc::default() }
     }
 
     fn query_filters(&self, section_kind: SecKind) -> Vec<(String, String)> {
@@ -1297,7 +1315,7 @@ impl BrowseState {
         mail: fn(&BrowseAdapter) -> &Mutex<Option<DirectoryResult<T>>>,
         dir: &'static str,
         project: fn(&crate::catalog::LibrarySection) -> Option<T>,
-        filtered: bool,
+        rail: Option<crate::catalog::RailSort>,
     ) {
         let current = self.cur();
         if self.states.get(current).is_none() || done {
@@ -1318,17 +1336,25 @@ impl BrowseState {
         let metadata_type = library_type.plex_type(self.sections[current].kind);
         let epoch = self.table_epoch();
         let asked = self.states[current].letters_key();
-        let filters: Vec<(String, String)> = if filtered {
+        let filters = if rail.is_some() {
             self.states[current].query_filters(self.sections[current].kind)
-                .into_iter().filter(|(term, _)| term != "type").collect()
         } else {
             Vec::new()
         };
+        let sort = self.states[current].sorts.get(self.states[current].sort_idx)
+            .map(|sort| sort.query(self.states[current].sort_desc)).unwrap_or_default();
         let worker_adapter = Arc::clone(&adapter);
         let spawned = nj_base::task::spawn_small("directory", move || {
             let list = catch_unwind(|| {
                 let mut values = Vec::new();
-                if let Some(container) = client.section_directory(key, dir, metadata_type, &filters) {
+                let response = match rail {
+                    Some(band) => client.section_rail(&SectionQuery {
+                        section_key: key, sort: &sort, filters: &filters,
+                        start: 0, size: 0, include_meta: false,
+                    }, band),
+                    None => client.section_directory(key, dir, metadata_type, &filters),
+                };
+                if let Some(container) = response {
                     values.extend(container.directory.iter().filter_map(project));
                 }
                 values
@@ -1358,14 +1384,13 @@ impl BrowseState {
                 id: directory.key.clone(),
                 title: directory.title.clone(),
             })
-        }, false);
+        }, None);
     }
     fn kick_letters(&self, adapter: &Arc<BrowseAdapter>) {
         // Counts landed for other filters are not done: the listing on screen still has none.
-        let done = self
-            .cur_state()
-            .map(|state| state.letters_done && state.letters_for == state.letters_key())
-            .unwrap_or(true);
+        let Some(state) = self.cur_state() else { return; };
+        let Some(rail) = state.rail_sort() else { return; };
+        let done = state.letters_done && state.letters_for == state.letters_key();
         self.kick_directory(
             adapter,
             done,
@@ -1376,7 +1401,7 @@ impl BrowseState {
                 (!directory.key.is_empty() && directory.size > 0)
                     .then(|| (directory.title.clone(), directory.size))
             },
-            true,
+            Some(rail),
         );
     }
     pub(crate) fn addressed_with_adapter(
@@ -1618,11 +1643,7 @@ impl BrowseState {
         let Some(state) = self.cur_state() else {
             return false;
         };
-        let title_asc = match state.sorts.get(state.sort_idx) {
-            Some(sort) => sort.key == "titleSort" && !state.sort_desc,
-            None => true,
-        };
-        title_asc && state.live_letters().len() > 1
+        state.live_letters().len() > 1
     }
     fn discovery_state(&self) -> SecFetch {
         if !self.sections.is_empty() || self.sources.iter().all(|source| source.sections_done) {

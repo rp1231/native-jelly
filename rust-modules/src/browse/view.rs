@@ -237,10 +237,6 @@ impl<'a> ListingView<'a> {
     }
     pub(crate) fn rail_available(self) -> bool {
         self.id().is_some()
-            && self
-                .sorts()
-                .get(self.sort_index())
-                .is_none_or(|s| s.key == "titleSort" && !self.sort_desc())
             && self.letters().len() > 1
     }
     pub(crate) fn letter_start(self, index: usize) -> usize {
