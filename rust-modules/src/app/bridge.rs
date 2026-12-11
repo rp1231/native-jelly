@@ -1265,6 +1265,10 @@ impl Bridge {
         use crate::ui::screen::ScreenArg;
         arg.chrome() == nj_machine::machine::Chrome::TabBar
     }
+
+    pub(crate) fn publish_wall_clock(&mut self, unix_s: Option<i64>) -> bool {
+        self.chrome.set_wall_clock(unix_s)
+    }
 }
 
 impl Bridge {
@@ -1301,6 +1305,9 @@ impl Rig<AppHost> for Bridge {
         let p = crate::ui::Painter::root().alpha(nav.chrome_alpha);
         let chrome = self.chrome.read(self.strip.chip_expand_pos());
         self.strip.draw(chrome.labels, p, glass.tab_band_mut());
+        if let Some(clock) = self.chrome.wall_clock() {
+            crate::ui::widgets::draw_top_bar_clock(p, clock);
+        }
         crate::ui::widgets::profile_chip_with(
             p,
             chrome.profile,

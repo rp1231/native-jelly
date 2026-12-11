@@ -2000,7 +2000,7 @@ pub(crate) fn set_playing_markers_for_test(state: &mut MetadataState, markers: V
 /// A compact descriptor of the item currently *playing*, for the in-player Info card. Unlike
 /// `current()` (which stays on the detail page's show/movie), this always describes the playing
 /// **leaf**: an episode carries the show title + SxEy + episode name + its still; a movie carries the
-/// movie title + landscape art. Set by the play paths — `sync_now_playing()` after a leaf load, or
+/// movie title + poster. Set by the play paths — `sync_now_playing()` after a leaf load, or
 /// explicitly by show-page episode play (where `current()` is still the show).
 #[derive(Clone, Debug)]
 pub(crate) struct NowPlaying {
@@ -2024,12 +2024,17 @@ pub(crate) struct NowPlaying {
     pub(crate) year: i64,
     pub(crate) dur_ms: i64,
     pub(crate) rating: String,
-    pub(crate) thumb: String, // 16:9 still (episode) / landscape art (movie)
+    pub(crate) thumb: String, // 16:9 still (episode) / poster (movie)
     pub(crate) detail_rk: String, // "Go to Show"/"Go to Movie" target
 }
 fn set_now_playing(state: &mut MetadataState, np: Option<NowPlaying>) {
     state.now = np;
 }
+
+pub(crate) fn info_art(detail: &Detail) -> &str {
+    if detail.thumb.is_empty() { &detail.art } else { &detail.thumb }
+}
+
 /// Refresh `now_playing` from `current()` — call after a leaf `load_detail` (Continue-Watching /
 /// off-catalog play, where `current()` becomes the played leaf). A show/season load leaves it None.
 fn sync_now_playing(state: &mut MetadataState) {
@@ -2059,11 +2064,7 @@ fn sync_now_playing(state: &mut MetadataState) {
             year: d.year,
             dur_ms: d.dur_ms,
             rating: d.rating.clone(),
-            thumb: if !d.art.is_empty() {
-                d.art.clone()
-            } else {
-                d.thumb.clone()
-            },
+            thumb: info_art(d).to_owned(),
             detail_rk: d.rk.clone(),
         }),
         _ => None, // show / season → not a playing leaf
@@ -2098,11 +2099,7 @@ pub(crate) fn trailer_now_playing(
         year: d.year,
         dur_ms: extra.dur_ms,
         rating: d.rating.clone(),
-        thumb: if !d.art.is_empty() {
-            d.art.clone()
-        } else {
-            d.thumb.clone()
-        },
+        thumb: info_art(d).to_owned(),
         detail_rk: d.rk.clone(),
     })
 }

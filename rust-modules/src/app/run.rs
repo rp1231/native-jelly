@@ -317,6 +317,12 @@ fn clock_and_press(app: &mut App, fr: &mut Frame) {
     // stamp `dt` so a spring's velocity can be judged as travel-this-frame rather than as
     // a bare units-per-second. The decision itself is taken just above `glViewport`.
     nj_machine::idle::frame_begin(fr.dt);
+    if app.pages.top_arg().is_some_and(super::bridge::Bridge::draws_chrome_for) {
+        let reading = if controlled_replay(app) { None } else { crate::ui::fmt::unix_now_s() };
+        if app.bridge.publish_wall_clock(reading) {
+            nj_machine::idle::invalidate();
+        }
+    }
     // Is a page capture still in flight on the GPU, and is recorded text still warming? Latched
     // once, before the springs step, so the held appear spring and the present gate below read
     // the same answer — and, being the machine's speed rather than the inputs, recorded or

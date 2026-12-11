@@ -415,6 +415,11 @@ impl PlayerScreen {
             mix(pos as u64);
             mix(crate::player::seek_display_ns() as u64);
             mix(crate::player::TX.scrub_ns.load(Relaxed) as u64);
+            if let Some(finish) = crate::ui::fmt::unix_now_s()
+                .and_then(|now| crate::ui::fmt::finish_unix_s(now, pos, crate::player::duration_ns()))
+            {
+                mix(finish.div_euclid(60) as u64);
+            }
         }
         mix(u64::from(crate::player::TX.paused.load(Relaxed)));
         // …subtitles are NOT conditional: they are drawn on every frame of the route, HUD or no
