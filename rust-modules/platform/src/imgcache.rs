@@ -28,6 +28,23 @@ const HEADER_LEN: usize = 24;
 pub struct DiskKey {
     name: String,
     legacy: Option<String>,
+    freshness: Freshness,
+}
+
+/// **When a kept image is checked with its server again.** The client that judged a request
+/// cacheable says which: one whose key cannot tell an old picture from a new one is re-checked
+/// after [`REFRESH_AFTER`]; one versioned by what it carries (a Jellyfin image tag) never is,
+/// because a changed picture arrives under a new key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Freshness {
+    AfterADay,
+    Never,
+}
+
+impl Freshness {
+    fn stale(self, fetched: u64, now: SystemTime) -> bool {
+        self == Freshness::AfterADay && stale(fetched, now)
+    }
 }
 
 pub struct CachedImage {
@@ -118,6 +135,47 @@ pub fn classify(server_namespace: &str, built_key: &str) -> Option<DiskKey> {
     Some(DiskKey {
         name: format!("image-{}.img", hex_digest(&identity)),
         legacy,
+        freshness: Freshness::AfterADay,
+    })
+}
+
+/// The durable key of a server's artwork request that its client has already judged cacheable:
+/// `namespace` (the server it was asked of), the request `path`, and every query parameter of
+/// `query` except those named in `ignore`, compared decoded and in any order, kept under the
+/// client's own [`Freshness`]. Nothing here knows which server software made the request; the
+/// client that calls it decides that.
+pub fn classify_request(
+    namespace: &str,
+    path: &str,
+    query: &str,
+    ignore: &[&str],
+    freshness: Freshness,
+) -> Option<DiskKey> {
+    if namespace.is_empty() || path.is_empty() {
+        return None;
+    }
+    let mut params: Vec<(String, String)> = query
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .filter(|(k, _)| !ignore.iter().any(|i| k.eq_ignore_ascii_case(i)))
+        .collect();
+    params.sort();
+    let mut identity = Vec::new();
+    for field in ["plx-request-v1", namespace, path]
+        .into_iter()
+        .chain(params.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]))
+    {
+        identity.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        identity.extend_from_slice(field.as_bytes());
+    }
+    Some(DiskKey {
+        name: format!("image-{}.img", hex_digest(&identity)),
+        legacy: None,
+        freshness,
     })
 }
 
@@ -147,6 +205,7 @@ pub fn classify_baked(
     Some(DiskKey {
         name: format!("image-{}.img", hex_digest(&identity)),
         legacy: None,
+        freshness: Freshness::AfterADay,
     })
 }
 
@@ -342,7 +401,7 @@ impl Cache {
                     index.touch(&key.name, now);
                     return Some(CachedImage {
                         bytes,
-                        stale: stale(fetched, now),
+                        stale: key.freshness.stale(fetched, now),
                     });
                 }
                 None => {
@@ -364,7 +423,7 @@ impl Cache {
         }
         Some(CachedImage {
             bytes,
-            stale: stale(fetched, now),
+            stale: key.freshness.stale(fetched, now),
         })
     }
 
