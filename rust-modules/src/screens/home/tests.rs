@@ -588,7 +588,7 @@ fn drawn_card_geometry_includes_press_but_its_rest_anchor_does_not() {
     let _guard = nj_base::testlock::serial();
     let mut state = crate::catalog_fetch::PmsState::default();
     let adapter = std::sync::Arc::new(crate::catalog_fetch::PmsAdapter::default());
-    crate::catalog_fetch::seed_for_test(&mut state, &adapter, 3, crate::catalog_fetch::HubState::Ready);
+    crate::catalog_fetch::seed_grid_for_test(&mut state, &adapter, 1, 3);
     let snapshot = crate::catalog_fetch::hubs_snapshot(&state);
     let mut s = screen(snapshot.view());
     s.snap.jump(1.0);
