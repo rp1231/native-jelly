@@ -180,20 +180,8 @@ impl Client {
         }
         let (path, query) = request.split_once('?')?;
         (path == "/photo/:/transcode").then_some(())?;
-        query_box(query, "width", "height")
+        super::client::query_box(query, "width", "height")
     }
-}
-
-/// `(width, height)` read from a query's two named size parameters, both present and non-zero.
-pub(crate) fn query_box(query: &str, width: &str, height: &str) -> Option<(u32, u32)> {
-    let param = |name: &str| {
-        query.split('&').find_map(|p| {
-            let (k, v) = p.split_once('=')?;
-            (k == name).then(|| v.parse::<u32>().ok()).flatten()
-        })
-    };
-    let (w, h) = (param(width)?, param(height)?);
-    (w > 0 && h > 0).then_some((w, h))
 }
 
 #[cfg(test)]
