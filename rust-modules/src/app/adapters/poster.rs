@@ -2366,6 +2366,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_long_art_path_claims_and_reuses_the_same_slot() {
+        let (_fresh, sid, _) = one_server();
+        let path = format!("https://images.example.test/resize?url={}", "a".repeat(600));
+        let key = key_for(sid, &path, 300, 300, 0);
+        assert!(key.len() > 600, "the request must retain the full URL");
+
+        for _ in 0..2 {
+            lookup(sid, &key, Touch::Draw);
+            let g = store();
+            let mut claimed = g.slots.iter().filter(|slot| slot.state != P_EMPTY);
+            let slot = claimed.next().expect("a long request claims a slot");
+            assert_eq!(key_bytes(slot), key.as_bytes());
+            assert!(claimed.next().is_none(), "the next draw reuses the slot");
+        }
+    }
+
     /// The store's precondition, asserted where it actually lives.
     ///
     /// `poster_key` refusing is only half the guarantee: [`lookup`] takes a `&str` from three
