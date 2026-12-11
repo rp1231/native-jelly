@@ -92,11 +92,6 @@ pub(crate) fn dynamic_range(hdr: bool, dolby_vision: bool) -> Option<&'static st
     }
 }
 
-pub(crate) fn unix_now_s() -> Option<i64> {
-    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
-    i64::try_from(elapsed.as_secs()).ok()
-}
-
 pub(crate) fn finish_unix_s(now_s: i64, pos_ns: i64, dur_ns: i64) -> Option<i64> {
     let left = dur_ns.saturating_sub(pos_ns.max(0));
     if left <= 0 {

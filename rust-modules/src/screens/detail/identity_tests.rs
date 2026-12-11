@@ -336,7 +336,7 @@ fn a_failed_addressed_return_retires_the_intent_and_falls_back() {
     assert_eq!(test_store().view().detail_request_status(ServerId::UNSET, "a"), Some(false));
     d.store_changed(StoreId::Metadata.ord(), 64);
     frame(&mut d, &mut rig, 64);
-    assert_eq!(d.focus().unwrap().elem, hero::ELEM_PLAY);
+    assert_eq!(d.focus().unwrap().elem, super::RETRY_ELEM);
     assert!(!screen(&d).return_pending && screen(&d).restore_intent.is_none());
     test_store().run(MetadataCmd::Clear);
 }

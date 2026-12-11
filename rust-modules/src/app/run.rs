@@ -63,6 +63,8 @@ pub(crate) struct Frame {
     pub(crate) ctrl: crate::appkit::player_hud::ControlSlot,
     /// `clock::now()` at the ingest boundary — THE frame time every phase after it uses.
     pub(crate) now: u32,
+    /// Wall time for display, sampled once outside the screen and omitted during replay.
+    wall_unix_s: Option<i64>,
     /// Seconds since the previous frame's `now`, clamped to 50 ms (the animation timestep).
     pub(crate) dt: f32,
     /// Something under a modal surface is still moving (its host must not freeze yet).
@@ -82,6 +84,7 @@ impl Frame {
         Frame {
             ctrl: crate::appkit::player_hud::slot(ps, meta),
             now: 0,
+            wall_unix_s: None,
             dt: 0.0,
             underlay_moving: false,
             player: false,
@@ -317,11 +320,12 @@ fn clock_and_press(app: &mut App, fr: &mut Frame) {
     // stamp `dt` so a spring's velocity can be judged as travel-this-frame rather than as
     // a bare units-per-second. The decision itself is taken just above `glViewport`.
     nj_machine::idle::frame_begin(fr.dt);
-    if app.pages.top_arg().is_some_and(super::bridge::Bridge::draws_chrome_for) {
-        let reading = if controlled_replay(app) { None } else { crate::ui::fmt::unix_now_s() };
-        if app.bridge.publish_wall_clock(reading) {
-            nj_machine::idle::invalidate();
-        }
+    let chrome = app.pages.top_arg().is_some_and(super::bridge::Bridge::draws_chrome_for);
+    if (chrome || matches!(app.route(), AppArg::Player)) && !controlled_replay(app) {
+        fr.wall_unix_s = nj_platform::tv::unix_now_s();
+    }
+    if chrome && app.bridge.publish_wall_clock(fr.wall_unix_s) {
+        nj_machine::idle::invalidate();
     }
     // Is a page capture still in flight on the GPU, and is recorded text still warming? Latched
     // once, before the springs step, so the held appear spring and the present gate below read
@@ -374,8 +378,10 @@ unsafe fn prepare_window(app: &mut App, fr: &mut Frame) {
     // `PlayerScreen::clock_fingerprint` is the inventory and the argument. Nothing to do off
     // the route — the page is not mounted and nothing it owns is on screen.
     if fr.player {
-        let fp = super::bridge::player(&app.pages)
-            .map(|p| p.clock_fingerprint(&app.player.session, fr.now));
+        let fp = super::bridge::player_mut(&mut app.pages).map(|p| {
+            p.wall_unix_s = fr.wall_unix_s;
+            p.clock_fingerprint(&app.player.session, fr.now)
+        });
         if let Some(fp) = fp {
             if app.player.note_clock(fp) {
                 nj_machine::idle::invalidate();

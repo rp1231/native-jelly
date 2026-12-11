@@ -1660,6 +1660,7 @@ impl Playbar {
         focus: i32,
         since_play_ms: Option<u32>,
         now: u32,
+        wall_unix_s: Option<i64>,
     ) -> Self {
         let scrub = crate::player::TX.scrub_ns.load(Relaxed);
         // while a seek is loading, freeze the playhead at the target (no wobble through the reopen);
@@ -1688,7 +1689,7 @@ impl Playbar {
         let finish_unix_s = if live_edge {
             None
         } else {
-            crate::ui::fmt::unix_now_s().and_then(|now| crate::ui::fmt::finish_unix_s(now, dispos, dur_ns))
+            wall_unix_s.and_then(|now| crate::ui::fmt::finish_unix_s(now, dispos, dur_ns))
         };
         Self {
             pos_ns: dispos,
@@ -1905,6 +1906,7 @@ pub(crate) fn draw_hud(
     btn: i32,
     tab: i32,
     now: u32,
+    wall_unix_s: Option<i64>,
     transport: bool,
     measure: &dyn nj_machine::machine::Measure,
     meta: crate::metadata::MetadataView<'_>,
@@ -1999,7 +2001,7 @@ pub(crate) fn draw_hud(
             }
         }
 
-        let bar=Playbar::live(ps,busy,focus,row.since_play_ms(now),now);
+        let bar=Playbar::live(ps,busy,focus,row.since_play_ms(now),now,wall_unix_s);
         draw_playbar(p,bar,measure);
         let scrub=crate::player::TX.scrub_ns.load(Relaxed);
         if scrub>=0 {

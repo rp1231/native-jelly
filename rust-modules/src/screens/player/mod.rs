@@ -203,6 +203,8 @@ pub(crate) struct PlayerScreen {
     failure_up: bool,
     /// The transport clocks' prewarm memo — a render resource, not logical state (`prepare`).
     clock_warm: crate::appkit::player_hud::ClockWarm,
+    /// The app's wall-clock sample for this frame's finish estimate.
+    pub(crate) wall_unix_s: Option<i64>,
     /// A Live TV channel number being typed on the remote's number keys.
     channel_entry: ChannelEntry,
     /// The Live TV channel playing at the last Tick, and the one before it: `0` typed first tunes
@@ -241,6 +243,7 @@ impl PlayerScreen {
             failure_sel: 0,
             failure_up: false,
             clock_warm: Default::default(),
+            wall_unix_s: None,
             channel_entry: ChannelEntry::default(),
             on_channel: None,
             previous_channel: None,
@@ -317,6 +320,7 @@ impl PlayerScreen {
             self.hud.nav.btn,
             self.hud.nav.tab,
             now,
+            self.wall_unix_s,
             self.transport,
             measure,
             meta,
@@ -446,7 +450,7 @@ impl PlayerScreen {
             mix(pos as u64);
             mix(crate::player::seek_display_ns() as u64);
             mix(crate::player::TX.scrub_ns.load(Relaxed) as u64);
-            if let Some(finish) = crate::ui::fmt::unix_now_s()
+            if let Some(finish) = self.wall_unix_s
                 .and_then(|now| crate::ui::fmt::finish_unix_s(now, pos, crate::player::duration_ns()))
             {
                 mix(finish.div_euclid(60) as u64);
