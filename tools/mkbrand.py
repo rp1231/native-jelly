@@ -108,17 +108,6 @@ def mark(side):
     return out.resize((side, side), Image.LANCZOS)
 
 
-def glow(size, center, radius, color, strength):
-    g = Image.new("L", size, 0)
-    d = ImageDraw.Draw(g)
-    cx, cy = center
-    d.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=int(255 * strength))
-    g = g.filter(ImageFilter.GaussianBlur(radius * 0.6))
-    layer = Image.new("RGBA", size, color + (0,))
-    layer.putalpha(g)
-    return layer
-
-
 def logo_master(path, side=1254):
     # Flat panel: the launcher paints iconColor behind the tile, and mkicons.py both samples the
     # corner for it and measures "ink" as anything off-panel, so a glow would read as logo.
@@ -129,9 +118,8 @@ def logo_master(path, side=1254):
 
 
 def splash_master(path, w=1920, h=1080):
-    img = Image.new("RGBA", (w, h), BG + (255,))
-    img = Image.alpha_composite(img, glow((w, h), (w / 2, h * 0.42), 360, VIOLET, 0.30))
-    img = Image.alpha_composite(img, glow((w, h), (w * 0.58, h * 0.46), 260, CYAN, 0.12))
+    # The OLED splash lights only the lockup. The launcher tile keeps its own panel color.
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 255))
     m = mark(250)
     img.alpha_composite(m, ((w - m.width) // 2 + 6, int(h * 0.42 - m.height / 2) - 40))
 

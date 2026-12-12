@@ -1459,11 +1459,16 @@ are exactly 1920×1080. Captured on the panel: full-bleed, no letterbox, no crop
 the first sample and handing straight to the UI with no black frame at 2.8 s sampling.
 
 LG's "the splash screen should not be black" line is not enforced — **Apple TV's own splash is
-99.5 % pure black**; ours is 66 %.
+99.5 % pure black**. Ours is pure black too (97.8 % of its pixels are #000000, 2026-12-11): an OLED
+panel switches a #000000 pixel fully off, so the field behind the mark and wordmark stays dark
+instead of glowing faintly while the app boots.
 
-The master arrives at 1672×941, so the script resamples (LANCZOS, 1.148×). Measured cost: none
-detectable — 1 px 10–90 % edge transition and full contrast on both sides, because the art is
-vector-derived with hard edges. It refuses a master that is not 16:9 rather than letterboxing.
+`tools/mkbrand.py` draws `assets/splash-master.png` on that #000000 field at 1920×1080, and
+`tools/mkicons.py --splash` copies it at size. Cut it WITHOUT `--splash-lift`: that option exists
+for a non-black splash, and passing it would undo the OLED black field. A 16:9 master of another
+size is resampled (LANCZOS); the script refuses a master that is not 16:9 rather than letterboxing.
+Regenerating on another machine can move the wordmark's anti-aliasing by a level or two (the
+FreeType build Pillow links decides it), so commit the master and `pkg/splash.png` from one run.
 
 ### 10.3 The badged tile — the second install's artwork (2026-08-21, not yet seen on a panel)
 
