@@ -1,7 +1,7 @@
 //! Fixed-band rail owned by MasterDetail. Only Input owns its focused/remembered letter.
 use std::ffi::CString;
 use super::identity::{KeyRegistry, KeyRegion, region_of_elem};
-use super::layout::{rail_geom, rail_scroll_target, rail_track, MAX_LETTERS, RAIL_CAP_PAD, RAIL_PITCH, RAIL_TRACK_R};use crate::screens::registry::{LibraryIdentity, LibraryLike, LibrarySectionIdentity};
+use super::layout::{rail_geom, rail_scroll_target, rail_track, MAX_LETTERS, RAIL_CAP_PAD, RAIL_FOCUS_H, RAIL_FOCUS_INSET, RAIL_PITCH, RAIL_TRACK_R};use crate::screens::registry::{LibraryIdentity, LibraryLike, LibrarySectionIdentity};
 use crate::ui::consts::K_SCROLL;
 use crate::ui::frame::Budget;
 use nj_machine::machine::{Canon, Cx, EntryId, FocusKey, GroupId};
@@ -151,8 +151,9 @@ impl RailPart {
             let slot = self.slot(index, At::Drawn);
             let focused = f.focus.current == Some(FocusKey { entry: self.entry, elem: self.elems[index] });
             let ink = if focused {
-                let disc = Rect::new(slot.x + 3.0, slot.cy() - 19.0, slot.w - 6.0, 38.0);
-                q.rect(disc, 19.0, crate::ui::ACCENT, crate::ui::ACCENT, 0.0);
+                let pill = Rect::new(slot.x + RAIL_FOCUS_INSET, slot.cy() - RAIL_FOCUS_H * 0.5,
+                    slot.w - 2.0 * RAIL_FOCUS_INSET, RAIL_FOCUS_H);
+                q.rect(pill, RAIL_FOCUS_H * 0.5, crate::ui::ACCENT, crate::ui::ACCENT, 0.0);
                 crate::ui::ACCENT_INK
             } else if current == Some(index) { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
             crate::ui::label::Label::new(label.as_ptr(), theme::size::CAPTION, ink).bold()
