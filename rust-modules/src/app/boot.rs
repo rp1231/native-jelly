@@ -285,12 +285,18 @@ mod seam_order_tests {
 /// Hide the Magic Remote's on-screen pointer. A webOS-only concept: there is no such cursor to
 /// hide on a desktop, and `SDL_webOSCursorVisibility` exists in no SDL but LG's fork.
 ///
-/// One door rather than a branch at each of the five call sites, so the platform question is
-/// asked once and the call sites read the same on both.
+/// One door rather than a branch at each caller, so the platform question is asked once. Bringing
+/// the pointer back is the compositor's: it shows its own pointer on the next motion.
 ///
 /// Resolved at runtime rather than linked: webOS 3.4 ships SDL 2.0.3, which has none of LG's
 /// `SDL_webOS*` extensions, and a strong reference there is a lazily-bound PLT slot that kills
 /// the process on the first D-pad press (`tools/fwcompat.py --release 3.4.0`).
+///
+/// **Only LG's extension, no transparent-cursor fallback.** Upstream also swaps in a transparent
+/// SDL cursor for webOS 3.x, whose SDL has no `SDL_webOS*` export (issue #642, Plyn #1288). Native
+/// Jelly starts on webOS 4.0, and every 4.x-and-later release in `tools/fwcompat.py`'s inventory
+/// (4.4.2 through 11.2.0), like the webOS 4.5 dev set's SDL 2.0.14, exports
+/// `SDL_webOSCursorVisibility`, so that path could never run here.
 #[inline]
 pub(crate) unsafe fn hide_cursor() {
     #[cfg(not(feature = "hostsim"))]
@@ -306,6 +312,7 @@ pub(crate) unsafe fn hide_cursor() {
         }
     }
 }
+
 /// Advance the once-per-second LOOP-RATE window: bump `iters_ct` and, when a full second has
 /// elapsed, recompute `loop_shown`, reset the window, and return `true` so the caller logs the
 /// heartbeat with its own route/overlay tag. Shared by the player and home/detail draw paths.
@@ -1050,10 +1057,6 @@ pub(crate) unsafe fn construct(
         crate::dev::scenarios::arm_drawmask();
         crate::dev::scenarios::arm_cardsplit();
     }
-    // dev: /tmp/nativejelly-heroground — draw the hero's photograph and BOTH of its scrim fields
-    // in one pass instead of the art plus four blended gradient quads over it. Absent, the
-    // shipped four-quad path draws, which is what makes this an A/B on one binary.
-    if !controlled { crate::dev::scenarios::arm_heroground(); }
     // dev: /tmp/nativejelly-nobudget — the frame budget's A/B CONTROL leg (spec §8.1). Read here
     // with the other boot triggers; applied to the one `Budget` below, once the tree exists.
     let nobudget = !controlled && crate::dev::scenarios::nobudget_armed();

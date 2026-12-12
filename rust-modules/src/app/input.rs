@@ -30,7 +30,9 @@ use super::*;
 /// that gate to click at all).
 pub(crate) struct Pointer {
     pub(crate) dpad_mode: bool,  // D-pad input owns focus; pointer motion below the gate is ignored
-    pub(crate) cur_hidden: bool, // the LG cursor is hidden right now
+    pub(crate) cur_hidden: bool, // the cursor is hidden right now
+    back_hidden: bool,
+    back_installed: bool, // Back's hide was the one that hid the pointer
     pub(crate) mot_accum: f32,   // motion accumulated since D-pad mode was entered, in logical px
     pub(crate) prev_mx: f32,     // last motion's position, for that accumulation (-1 = none yet)
     pub(crate) prev_my: f32,
@@ -54,6 +56,8 @@ impl Pointer {
     pub(crate) const IDLE: Pointer = Pointer {
         dpad_mode: false,
         cur_hidden: false,
+        back_hidden: false,
+        back_installed: false,
         mot_accum: 0.0,
         prev_mx: -1.0,
         prev_my: -1.0,
@@ -62,6 +66,44 @@ impl Pointer {
         last_wheel: 0,
         edge: EdgeScroll::IDLE,
     };
+
+    /// Pointer motion: the compositor puts LG's pointer back on its own (`boot::hide_cursor`), so
+    /// this is bookkeeping — except while Back holds the pointer down through drift.
+    pub(crate) fn note_cursor_motion(&mut self) {
+        if self.cur_hidden && !self.back_hidden {
+            self.cur_hidden = false;
+        }
+    }
+
+    /// Mirror the player's Back hold. Motion that wakes the transport releases the pointer; any
+    /// other release releases only a hide Back itself installed, not one the D-pad or idle timer
+    /// had already put up.
+    pub(crate) fn sync_back_cursor(&mut self, state: BackCursor) {
+        let held = state == BackCursor::Held;
+        if held == self.back_hidden { return; }
+        self.back_hidden = held;
+        if held {
+            self.back_installed = !self.cur_hidden;
+            unsafe { hide_cursor(); }
+            self.cur_hidden = true;
+            self.edge.stop();
+        } else if state == BackCursor::Woken || self.back_installed {
+            self.note_cursor_motion();
+        }
+    }
+}
+
+pub(crate) const DPAD_MOTION_GATE: f32 = 120.0;
+
+/// Where the player's Back pointer hold stands after an input batch ([`Pointer::sync_back_cursor`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackCursor {
+    /// Back dismissed the transport and the pointer stays hidden through drift.
+    Held,
+    /// Deliberate motion on the same player woke the transport.
+    Woken,
+    /// The player left, was covered, or a surface took input.
+    Released,
 }
 
 /// How far from the top or bottom of the screen the pointer scrolls the page ([`EdgeScroll`]).
@@ -905,6 +947,8 @@ pub(crate) unsafe fn begin_fresh_press(
         if !ptr.dpad_mode || !ptr.cur_hidden {
             hide_cursor();
         }
+        // A direction takes over the hide from Back without flashing the pointer.
+        ptr.back_hidden = false;
         ptr.dpad_mode = true;
         ptr.cur_hidden = true;
         ptr.mot_accum = 0.0;
@@ -1701,5 +1745,41 @@ mod edge_scroll_tests {
         e.moved(SCR_W - 10.0, 540.0, false);
         assert!(!e.moved(SCR_W - 12.0, 540.0, false), "a sideways glide never holds the pointer's hover");
         assert!((0..100).filter_map(|i| e.pan(true, i * 16)).next().is_none(), "nor runs over a bar button");
+    }
+}
+
+#[cfg(test)]
+mod back_cursor_tests {
+    use super::*;
+
+    /// Leaving the player releases Back's hold without showing a pointer that the D-pad or the
+    /// idle timer had already hidden before Back (upstream #1288: cleanup restores only Back's
+    /// cursor).
+    #[test]
+    fn leaving_after_back_keeps_a_hide_back_did_not_install() {
+        let _g = nj_base::testlock::serial();
+        let mut ptr = Pointer::IDLE;
+        ptr.cur_hidden = true;
+        ptr.sync_back_cursor(BackCursor::Held);
+        ptr.sync_back_cursor(BackCursor::Released);
+        assert!(ptr.cur_hidden, "the earlier hide outlives Back's hold");
+    }
+
+    /// Back's own hide comes back on release, and deliberate motion shows the pointer whoever
+    /// hid it.
+    #[test]
+    fn release_restores_backs_own_hide_and_motion_restores_any() {
+        let _g = nj_base::testlock::serial();
+        let mut ptr = Pointer::IDLE;
+        ptr.sync_back_cursor(BackCursor::Held);
+        assert!(ptr.cur_hidden);
+        ptr.sync_back_cursor(BackCursor::Released);
+        assert!(!ptr.cur_hidden, "Back's own hide is put back");
+
+        let mut ptr = Pointer::IDLE;
+        ptr.cur_hidden = true;
+        ptr.sync_back_cursor(BackCursor::Held);
+        ptr.sync_back_cursor(BackCursor::Woken);
+        assert!(!ptr.cur_hidden, "motion wakes the pointer");
     }
 }

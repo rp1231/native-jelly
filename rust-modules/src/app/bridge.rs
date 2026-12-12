@@ -1265,6 +1265,10 @@ impl Bridge {
         use crate::ui::screen::ScreenArg;
         arg.chrome() == nj_machine::machine::Chrome::TabBar
     }
+
+    pub(crate) fn publish_wall_clock(&mut self, unix_s: Option<i64>) -> bool {
+        self.chrome.set_wall_clock(unix_s)
+    }
 }
 
 impl Bridge {
@@ -1301,6 +1305,9 @@ impl Rig<AppHost> for Bridge {
         let p = crate::ui::Painter::root().alpha(nav.chrome_alpha);
         let chrome = self.chrome.read(self.strip.chip_expand_pos());
         self.strip.draw(chrome.labels, p, glass.tab_band_mut());
+        if let Some(clock) = self.chrome.wall_clock() {
+            crate::ui::widgets::draw_top_bar_clock(p, clock);
+        }
         crate::ui::widgets::profile_chip_with(
             p,
             chrome.profile,
@@ -3121,16 +3128,10 @@ pub(crate) fn search_owns_input(d: &Dispatcher<AppHost>) -> bool {
             .is_some_and(|screen| screen.is::<crate::screens::search::SearchScreen>())
 }
 
-/// The top page edits text of its own: committed text goes to it as owned input rather than into
-/// the legacy queue.
+/// Search can adopt the platform keyboard. Every other field owns text while its requested
+/// keyboard is up; the dispatcher already knows which page or surface requested it.
 pub(crate) fn text_field_owns_input(d: &Dispatcher<AppHost>) -> bool {
-    search_owns_input(d)
-        || (!d.surface_up()
-            && d.top_screen().and_then(|screen| screen.as_any())
-                .is_some_and(|screen| screen.is::<crate::screens::jf_login::JfLoginScreen>()))
-        // A family page answers to the surface, which has no way to name its type from here.
-        || (!d.surface_up() && matches!(d.top_arg(), Some(AppArg::Playlists { item: None, .. })))
-        || matches!(d.top_surface_name(), Some(crate::screens::root_back::NAME | crate::screens::playlists::ADD_NAME))
+    search_owns_input(d) || d.system_keyboard_up()
 }
 
 /// **Does the page under the pointer glide at the screen's edges?** No surface is up and the top

@@ -1014,6 +1014,14 @@
     "value": "LIVE",
     "description": "Shown in place of the playback clock while a Live TV channel plays: the stream has no duration and is always at its live edge."
   },
+  "widgets.player.remaining_and_finish": {
+    "value": "{remaining} · Ends at {time}",
+    "description": "Playback HUD remaining duration and estimated finish time on the local clock.",
+    "args": {
+      "remaining": "str",
+      "time": "str"
+    }
+  },
   "widgets.player.live_tv": {
     "value": "Live TV",
     "description": "Context line above a Live TV channel's name in the player, followed by the programme on air when the guide has one."

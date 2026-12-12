@@ -263,13 +263,12 @@ impl HudState {
     /// rather than two lines in its caller so that the order is a thing a test can hold still,
     /// instead of a convention a later edit can quietly transpose.
     ///
-    /// That caller is `note_global_press`, NOT `begin_fresh_press` as it once was, and the
-    /// difference is the point of the split: an unsupported key never gets here at all.
+    /// The bare player samples during ordered input delivery. The loop samples for keys
+    /// consumed outside that path. Both callers filter unsupported keys.
     pub(crate) fn note_fresh_press(&mut self, ps: &crate::route::PlaybackSession, now: u32, is_paused: bool) {
         self.visible_at_press = self.visible(ps, now, is_paused);
-        // Any BOUND fresh key un-dismisses the HUD (UP-hide re-sets it). "Bound" and not "any" is
-        // the whole of `note_global_press`, the ONLY caller: an unsupported press never reaches
-        // here, so a colour button over a film no longer raises the transport.
+        // Any BOUND fresh key un-dismisses the HUD (UP-hide re-sets it). Both callers
+        // exclude unbound presses, so a colour button over a film leaves it dismissed.
         self.dismissed = false;
     }
 

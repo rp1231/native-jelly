@@ -2351,7 +2351,17 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0x6c023cc81806fc82.
 // The Live TV tab records each channel's favourite mark and whether it shows only favourites.
 // Previous pin: 0x39e01c6cdad27075.
-const SCREEN_SHAPES_PIN: u64 = 0x36ae7fbdafba5dfd;
+// The player's Back motion gate keeps its last position and fixed anchor in the canon.
+// Previous pin: 0x36ae7fbdafba5dfd. Re-record incompatible replay anchors.
+// The Library records the frame a Back to the first grid row arrives on.
+// Previous pin: 0x36ae7fbdafba5dfd. Re-record incompatible replay anchors.
+// Search records whether its query failed (the read-out's *Try again*, Plyn #1556).
+// Previous pin: 0x36ae7fbdafba5dfd.
+// Integrated: all three of the above (the player's alone pinned 0x29258008e3b6a0f8, the
+// Library's alone 0x34cbc04cb9bcba4e, Search's alone 0x62b55e2e290c520f).
+// The Library's layout records whether its rail is one of bands (the grid gives way to its track).
+// Previous pin: 0x74453ea3cd6278e1. Re-record incompatible replay anchors.
+const SCREEN_SHAPES_PIN: u64 = 0x281135709a734ead;
 
 #[cfg(test)]
 mod arg_tests {

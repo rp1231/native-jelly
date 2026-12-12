@@ -265,3 +265,24 @@ fn a_stale_pill_index_clamps_instead_of_panicking() {
     );
     assert_eq!(tab_scroll_target(&[], 0, 12.0), 0.0);
 }
+
+/// **The top bar's clock is the local time of day, set on the bar's trailing edge** (Plyn #1295,
+/// issue #9). The face is `fmt::time_of_day` — the 24-hour "HH:MM" every shipped locale reads —
+/// and it is drawn as one `BODY` run in secondary ink, right-aligned to the margin and inside the
+/// bar's pill band, clear of the tab track's widest extent.
+#[test]
+fn the_top_bar_clock_draws_the_local_time_on_the_bars_trailing_edge() {
+    let utc_0730 = 1_765_092_600; // 2025-12-07T07:30:00Z
+    let face = std::ffi::CString::new(crate::ui::fmt::time_of_day(utc_0730, 11 * 3600)).unwrap();
+    let runs = crate::ui::draw_census::capture_runs(|| draw_top_bar_clock(crate::ui::Painter::recording(), &face));
+    let [run] = &runs[..] else { panic!("one run, the clock: {runs:?}") };
+    assert_eq!(run.text, "18:30", "the local wall clock, 24-hour");
+    assert_eq!((run.size, run.ink), (theme::size::BODY, theme::TEXT_SECONDARY));
+    let right = crate::ui::consts::SCR_W - crate::ui::consts::MARGIN_X;
+    // A recorded run keeps its ANCHOR x (the painter right-aligns at draw time), so the margin is
+    // the anchor and the face extends `w` to its left.
+    assert!((run.at.x - right).abs() < 1.0, "anchored on the right margin: {:?}", run.at);
+    assert!(run.at.y >= TOP_BAR_Y && run.at.y <= TOP_BAR_Y + TAB_PILL_H, "inside the bar's band: {:?}", run.at);
+    let track_right = (crate::ui::consts::SCR_W + TAB_VIEW_MAX) * 0.5 + TAB_TRACK_PAD;
+    assert!(run.at.x - run.at.w > track_right, "clear of the widest tab track: {:?} vs {track_right}", run.at);
+}

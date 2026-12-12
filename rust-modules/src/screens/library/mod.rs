@@ -80,7 +80,7 @@ const TYPE: u32 = 7;
 const STRIP: GroupId = crate::ui::containers::tabs::STRIP;
 
 pub(crate) const SHAPE: [&str; 8] = [
-    "LibraryScreen{entry:u32,instance:u32,kind:u32,wanted_kind:Option<u32>,scroll:{pos:f32,vel:f32},scroll_target:f32,restore_scroll:Option<f32>,live:bool,initial:bool,provisional:Option<u32>,placed:[(group:u32,elem:u32)],sweep_down:bool,epoch:Option<u32>,query:Option<u32>,grid_reset_pending:bool,shelf_publication:Option<(HubsId{epoch:u32,sid:u32,section:u64},revision:u64)>,page_fade:Xfade{phase:u8,t:f32},grid_fade:Xfade{phase:u8,t:f32},pair:MasterDetailState{side:u32,follow:u32,band:u32,door:Option<u32>},pending:PendingTransactions,ground_seeded:bool,ground:PageGround,chrome:LibraryChrome,memory:PageMemory::Library,viewport_cache:[LibraryViewport],shelves:[{id:str,group:u32,heading:Option<(group:u32,elem:u32)>,landscape:bool,elems:[u32],motion:CardRow}],libraries:[(elem:u32,section:u32)],readout:u32,layout:LibraryLayout,target_layout:LibraryLayout,grid:LibraryGrid,rail:LibraryRail}",
+    "LibraryScreen{entry:u32,instance:u32,kind:u32,wanted_kind:Option<u32>,scroll:{pos:f32,vel:f32},scroll_target:f32,restore_scroll:Option<f32>,live:bool,initial:bool,provisional:Option<u32>,placed:[(group:u32,elem:u32)],sweep_down:bool,epoch:Option<u32>,query:Option<u32>,grid_reset_pending:bool,back_arrival:Option<u32>,shelf_publication:Option<(HubsId{epoch:u32,sid:u32,section:u64},revision:u64)>,page_fade:Xfade{phase:u8,t:f32},grid_fade:Xfade{phase:u8,t:f32},pair:MasterDetailState{side:u32,follow:u32,band:u32,door:Option<u32>},pending:PendingTransactions,ground_seeded:bool,ground:PageGround,chrome:LibraryChrome,memory:PageMemory::Library,viewport_cache:[LibraryViewport],shelves:[{id:str,group:u32,heading:Option<(group:u32,elem:u32)>,landscape:bool,elems:[u32],motion:CardRow}],libraries:[(elem:u32,section:u32)],readout:u32,layout:LibraryLayout,target_layout:LibraryLayout,grid:LibraryGrid,rail:LibraryRail}",
     transactions::SHAPE,
     crate::ui::widgets::PageGround::SHAPE,
     crate::ui::widgets::TabStrip::SHAPE,
@@ -179,6 +179,7 @@ pub(crate) struct LibraryScreen {
     epoch: Option<u32>,
     query: Option<u32>,
     grid_reset_pending: bool,
+    back_arrival: Option<u32>,
     shelf_publication: Option<(crate::browse::section_hubs::HubsId, u64)>,
     layout: Layout,
     target_layout: Layout,
@@ -229,6 +230,7 @@ impl LibraryScreen {
             ),
             toolbar: TOOLBAR_GROUP,
             libraries: Vec::new(), shelves: Vec::new(), section: None, epoch: None, query: None, grid_reset_pending: false,
+            back_arrival: None,
             shelf_publication: None, layout, target_layout: layout,
             scroll: Spring::at(0.0), scroll_target: 0.0, restore_scroll: None,
             viewports: Vec::new(),
@@ -244,6 +246,7 @@ impl LibraryScreen {
     }
 
     pub(crate) fn restore(&mut self, memory: &LibraryMemory) {
+        self.back_arrival = None;
         self.wanted_kind = None;
         self.keys = KeyRegistry::restore(memory);
         // A projection over the replaced registry cannot be retained, even if its basis matches.
@@ -299,11 +302,13 @@ impl LibraryScreen {
     fn sync<H: LibraryLike>(&mut self, cx: &Cx<'_, H>) {
         let listing = H::listing(cx);
         self.listed = listing.library_type();
-        self.layout = self.layout.with_episodes(self.listed == crate::browse::LibraryType::Episodes);
+        self.layout = self.layout.with_episodes(self.listed == crate::browse::LibraryType::Episodes)
+            .with_banded_rail(rail::banded(listing));
         let directory = H::directory(cx);
         let identity = listing.id().map(|id| LibrarySectionIdentity { sid: id.sid, key: id.section });
         let epoch = listing.id().map(|id| id.epoch).or(directory.epoch());
         let changed = self.section != identity || self.epoch != epoch;
+        if changed || self.query != listing.id().map(|id| id.query) { self.back_arrival = None; }
         if changed { self.grid_reset_pending = false; }
         else if self.query.is_some() && self.query != listing.id().map(|id| id.query) {
             self.grid_reset_pending = true;
@@ -483,12 +488,13 @@ impl LibraryScreen {
             // An empty answer keeps the heading row: its TYPE chip is how the reader leaves an
             // empty listing (no collections, no episodes) for one that has something in it.
             || (self.section.is_some() && self.wanted_kind.is_none() && self.readout == Readout::Empty);
-        let episodes = self.layout.is_episodes();
+        let (episodes, banded) = (self.layout.is_episodes(), self.layout.is_banded_rail());
         self.layout = if self.readout == Readout::Failed {
             Layout::failed(!self.libraries.is_empty(), &pitches)
         } else { Layout::new(!self.libraries.is_empty(), &pitches, rows, grid_head) }.with_episodes(episodes)
-            .with_grid_bands(self.pair.detail.band_geometry());
+            .with_banded_rail(banded).with_grid_bands(self.pair.detail.band_geometry());
         self.target_layout = Layout::new(!self.libraries.is_empty(), &targets, rows, grid_head).with_episodes(episodes)
+            .with_banded_rail(banded)
             .with_grid_focus(grid_focus.map(|index| index / self.layout.cols()));
         if self.grid_reset_pending {
             self.scroll_target = self.target_layout.row_reveal(0);
@@ -865,7 +871,7 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
             ScreenEvent::Mount | ScreenEvent::StoreChanged(..) => { self.sync(cx); }
             ScreenEvent::RestoreMemory(PageMemory::Library(memory)) => { self.restore(memory); self.sync(cx); }
             ScreenEvent::Enter(_) => { self.live = true; self.sync(cx); }
-            ScreenEvent::Cover => { self.live = false; }
+            ScreenEvent::Cover => { self.live = false; self.back_arrival = None; }
             ScreenEvent::Uncover => { self.live = true; self.sync(cx); }
             ScreenEvent::WillLeave(_) => { self.save_cursor(cx, fx); self.flush(fx); }
             ScreenEvent::App(AppMsg::Library(command)) => return self.command(*command, cx, fx),
@@ -903,7 +909,19 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
             ScreenEvent::FocusMoved { from, to, by } => {
                 let grid_focus = Some(*to).filter(|key| key.entry == self.entry)
                     .and_then(|key| self.pair.detail.index_of(key.elem));
-                self.pair.detail.focus_row(grid_focus.map(|index| index / self.layout.cols()), matches!(by, By::Dir | By::Pointer));
+                let left_grid = to.entry == self.entry && grid_focus.is_none()
+                    && from.is_some_and(|key| key.entry == self.entry && self.pair.detail.index_of(key.elem).is_some());
+                let back_arrival = self.back_arrival.take() == Some(to.elem) && to.entry == self.entry;
+                self.pair.detail.focus_row(grid_focus.map(|index| index / self.layout.cols()),
+                    left_grid || back_arrival || matches!(by, By::Dir | By::Pointer));
+                if left_grid { self.pair.detail.release_focus(); }
+                if let Some(index) = grid_focus {
+                    if back_arrival || matches!(by, By::Dir | By::Pointer) {
+                        self.pair.detail.pop_from_rest(index);
+                    } else if *by == By::Restore {
+                        self.pair.detail.restore_focus(index);
+                    }
+                }
                 // A key's move along a shelf brings it back to its focus; a hover does not.
                 if *by != By::Pointer {
                     for shelf in &mut self.shelves {
@@ -913,14 +931,6 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
                 if matches!(by, By::Dir | By::Pointer) {
                     self.initial = false;
                     self.provisional = None;
-                    // A deliberate move is the only focus change the poster wall animates: the
-                    // tile grows from rest over the frames after this, as a shelf's does. A
-                    // restore or a reconcile is left to `GridPart::tick`, which adopts its cell
-                    // at full scale so a page returning from a Detail push lands as it was left.
-                    if let Some(index) = Some(*to).filter(|key| key.entry == self.entry)
-                        .and_then(|key| self.pair.detail.index_of(key.elem)) {
-                        self.pair.detail.pop_from_rest(index);
-                    }
                 }
                 let from_group = from.and_then(|key| <Self as Focusable<H>>::group_of(self, &key.elem, cx));
                 let to_group = <Self as Focusable<H>>::group_of(self, &to.elem, cx);
@@ -1130,7 +1140,19 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
                         self.reseat(FocusTarget::ContainerGroup(self.pair.groups_config().detail), fx);
                         return Handled::Yes;
                     }
-                    if self.scroll_target > 0.5 {
+                    if let Some((row, col)) = self.grid_position(cx.focus.current) {
+                        if row > 0 {
+                            if let Some(elem) = self.pair.detail.elem_at(col) {
+                                self.back_arrival = Some(elem);
+                                self.scroll_target = self.target_layout.row_reveal(0);
+                                self.reseat(FocusTarget::Elem(self.key(elem)), fx);
+                                return Handled::Yes;
+                            }
+                        }
+                        self.scroll_target = 0.0;
+                        let group = if self.libraries.is_empty() { self.toolbar } else { LIBRARY_GROUP };
+                        self.reseat(FocusTarget::ContainerGroup(group), fx);
+                    } else if self.scroll_target > 0.5 {
                         self.scroll_target = 0.0;
                         self.reseat(FocusTarget::ContainerGroup(self.first_group()), fx);
                     } else { fx.push(Fx::App(AppFx::Library(LibraryReq::BackToHome { kind: self.kind }))); }
@@ -1388,6 +1410,7 @@ impl LogicalState for LibraryScreen {
         c.option(self.epoch, |c, value| { c.u32(value); });
         c.option(self.query, |c, value| { c.u32(value); });
         c.bool(self.grid_reset_pending);
+        c.option(self.back_arrival, |c, value| { c.u32(value); });
         c.option(self.shelf_publication, |c, (id, revision)| {
             c.u32(id.epoch).u32(u32::from(id.sid.raw())).u64(id.section as u64).u64(revision);
         });

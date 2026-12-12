@@ -13,6 +13,12 @@ pub(crate) enum SearchCmd {
     SetQuery(String),
     /// An owned draft cannot submit into a replacement profile's Search store.
     SetQueryScoped { profile_generation: u32, query: String },
+    /// Run the query the field holds AGAIN after its answer was a failure (`State::Failed`): a new
+    /// generation, every source asked afresh, the debounce restarted. `SetQuery` of the same string
+    /// is a no-op by design (a caller may hand it every frame), so it cannot say this. Refused
+    /// unless the store is `Failed` at `query_gen` (the answer the screen drew) for
+    /// `profile_generation`: a stale press has no failure to retry.
+    Retry { profile_generation: u32, query_gen: u32 },
     /// A submitted search, not each keystroke; history is scoped to the active profile.
     RememberRecent { profile_generation: u32, term: String },
     ClearRecents { profile_generation: u32 },

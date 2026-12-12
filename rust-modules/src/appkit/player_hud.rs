@@ -71,38 +71,61 @@ fn display_pos_ns(loading: bool, seekdisp: i64, scrub: i64, livepos: i64) -> i64
 /// it (`ui::dispatch`) and an offer for a resident string is one cache probe.
 #[derive(Default)]
 pub(crate) struct ClockWarm {
-    /// The (elapsed, remaining) seconds `strings` were formatted for.
-    key: Option<(i64, i64)>,
+    /// The (elapsed, remaining) seconds and the finish estimate's minute `strings` were formatted
+    /// for.
+    key: Option<(i64, i64, Option<i64>)>,
     /// `(text, bold)` exactly as [`draw_playbar`] hands them to `Painter::text`.
     strings: Vec<(CString, c_int)>,
 }
 
 impl ClockWarm {
     /// Queue the clocks for the playhead the playbar would draw right now.
-    pub(crate) fn queue_live(&mut self, ps: &crate::route::PlaybackSession) {
+    /// `wall_unix_s` is the frame's display-time sample, as [`Playbar::live`] reads it for the
+    /// finish estimate.
+    pub(crate) fn queue_live(&mut self, ps: &crate::route::PlaybackSession, wall_unix_s: Option<i64>) {
         let pos = display_pos_ns(
             crate::player::loading(ps),
             crate::player::seek_display_ns(),
             crate::player::TX.scrub_ns.load(Relaxed),
             crate::player::playpos_ns(),
         );
-        self.queue(pos, crate::player::duration_ns());
+        let dur = crate::player::duration_ns();
+        // the playbar's own rule: no finish estimate at a live edge
+        let finish = if crate::route::is_live(ps) {
+            None
+        } else {
+            wall_unix_s.and_then(|now| crate::ui::fmt::finish_unix_s(now, pos, dur))
+        };
+        self.queue(pos, dur, finish);
     }
 
-    /// Queue the clocks [`draw_playbar`] draws at `pos_ns` of `dur_ns`, and one second on.
-    fn queue(&mut self, pos_ns: i64, dur_ns: i64) {
+    /// Queue the clocks [`draw_playbar`] draws at `pos_ns` of `dur_ns`, and one second on. With a
+    /// finish estimate the remaining clock is the label it is drawn in ("-0:36 · ends 19:00").
+    fn queue(&mut self, pos_ns: i64, dur_ns: i64, finish_unix_s: Option<i64>) {
         const SEC_NS: i64 = 1_000_000_000;
-        // `fmt::clock` floors to whole seconds and clamps at zero; the key is that same second.
-        let key = ((pos_ns / SEC_NS).max(0), ((dur_ns - pos_ns) / SEC_NS).max(0));
+        // `fmt::clock` floors to whole seconds and clamps at zero; the key is that same second,
+        // and the finish label changes only with its minute.
+        let key = (
+            (pos_ns / SEC_NS).max(0),
+            ((dur_ns - pos_ns) / SEC_NS).max(0),
+            finish_unix_s.map(|f| f.div_euclid(60)),
+        );
         if self.key != Some(key) {
             self.key = Some(key);
             self.strings.clear();
-            let (el, rem) = key;
+            let (el, rem, _) = key;
+            let remaining = |secs: i64| {
+                let clock = fmt_time(secs * SEC_NS, true);
+                finish_unix_s.map_or_else(|| clock.clone(), |finish| {
+                    let time = crate::ui::fmt::time_of_day(finish, crate::ui::fmt::local_offset_s(finish));
+                    nj_platform::i18n::msg::widgets_player_remaining_and_finish(&clock, &time)
+                })
+            };
             let clocks = [
                 (fmt_time(el * SEC_NS, false), 1),
-                (fmt_time(rem * SEC_NS, true), 0),
+                (remaining(rem), 0),
                 (fmt_time((el + 1) * SEC_NS, false), 1),
-                (fmt_time((rem - 1).max(0) * SEC_NS, true), 0),
+                (remaining((rem - 1).max(0)), 0),
             ];
             self.strings.extend(clocks.into_iter().filter_map(|(s, bold)| Some((CString::new(s).ok()?, bold))));
         }
@@ -1648,6 +1671,7 @@ pub(crate) struct Playbar {
     /// A Live TV channel ([`crate::route::is_live`]): no duration and nothing to seek, so the bar
     /// stands full at the live edge and the clocks give way to a LIVE label.
     pub(crate) live_edge: bool,
+    pub(crate) finish_unix_s: Option<i64>,
 }
 
 impl Playbar {
@@ -1659,6 +1683,7 @@ impl Playbar {
         focus: i32,
         since_play_ms: Option<u32>,
         now: u32,
+        wall_unix_s: Option<i64>,
     ) -> Self {
         let scrub = crate::player::TX.scrub_ns.load(Relaxed);
         // while a seek is loading, freeze the playhead at the target (no wobble through the reopen);
@@ -1682,13 +1707,21 @@ impl Playbar {
         // Gated on `busy`, not on `loading()`: with `loading()` the transport lit the same spinner
         // the centred read-out was already showing, for the whole of every load AND every seek.
         let paused = crate::player::TX.paused.load(Relaxed);
+        let dur_ns = crate::player::duration_ns();
+        let live_edge = crate::route::is_live(ps);
+        let finish_unix_s = if live_edge {
+            None
+        } else {
+            wall_unix_s.and_then(|now| crate::ui::fmt::finish_unix_s(now, dispos, dur_ns))
+        };
         Self {
             pos_ns: dispos,
-            dur_ns: crate::player::duration_ns(),
+            dur_ns,
             knob,
             mark: transport_mark(paused, busy, scrub >= 0, dispos, livepos, since_play_ms),
             now,
-            live_edge: crate::route::is_live(ps),
+            live_edge,
+            finish_unix_s,
         }
     }
 }
@@ -1783,7 +1816,11 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn nj_machine::m
             measure,
         )
     };
-    let rem = fmt_time(dur - dispos, true);
+    let remaining = fmt_time(dur - dispos, true);
+    let rem = bar.finish_unix_s.map_or_else(|| remaining.clone(), |finish| {
+        let time = crate::ui::fmt::time_of_day(finish, crate::ui::fmt::local_offset_s(finish));
+        nj_platform::i18n::msg::widgets_player_remaining_and_finish(&remaining, &time)
+    });
     // MEASURE the label, never estimate it. `chars * CAPTION * 0.52` was an Arial-calibrated
     // constant guarding a real behaviour — the remaining clock hides before the moving elapsed
     // clock can reach it — and it only ever worked because it over-estimated: under Arial it
@@ -1892,6 +1929,7 @@ pub(crate) fn draw_hud(
     btn: i32,
     tab: i32,
     now: u32,
+    wall_unix_s: Option<i64>,
     transport: bool,
     measure: &dyn nj_machine::machine::Measure,
     meta: crate::metadata::MetadataView<'_>,
@@ -1986,7 +2024,7 @@ pub(crate) fn draw_hud(
             }
         }
 
-        let bar=Playbar::live(ps,busy,focus,row.since_play_ms(now),now);
+        let bar=Playbar::live(ps,busy,focus,row.since_play_ms(now),now,wall_unix_s);
         draw_playbar(p,bar,measure);
         let scrub=crate::player::TX.scrub_ns.load(Relaxed);
         if scrub>=0 {
@@ -2073,7 +2111,7 @@ mod tests {
         // 1:23.4 into a 2:00 item: the draw shows "1:23" (bold) and "-0:36" (regular).
         let (pos, dur) = (83_400_000_000, 120_000_000_000);
         assert_eq!((fmt_time(pos, false), fmt_time(dur - pos, true)), ("1:23".into(), "-0:36".into()));
-        warm.queue(pos, dur);
+        warm.queue(pos, dur, None);
         // `prepare` may run on a frame the loop then does not present: it records, uploads nothing.
         assert!(nj_gfx::text::prewarm_pending(), "prepare queued the clocks");
         assert!(!nj_gfx::text::prewarm_resident_for_test(b"1:23", sz, 1), "prepare itself uploaded");
@@ -2091,15 +2129,30 @@ mod tests {
         // The draw empties the queue every frame, so the offer is repeated every prepared frame —
         // and an undrained offer must come back rather than be remembered as done.
         nj_gfx::text::reset_prewarm_for_test();
-        warm.queue(pos + 16_000_000, dur);
+        warm.queue(pos + 16_000_000, dur, None);
         assert!(nj_gfx::text::prewarm_pending(), "the same second was not offered again");
 
         // The end of the item: nothing below zero, and no string the clock cannot show.
         nj_gfx::text::reset_prewarm_for_test();
-        warm.queue(dur + 5_000_000_000, dur);
+        warm.queue(dur + 5_000_000_000, dur, None);
         crate::ui::panel_motion::PanelMotion::drain_queued_text_for_test();
         assert!(nj_gfx::text::prewarm_resident_for_test(b"-0:00", sz, 0));
         assert!(nj_gfx::text::prewarm_resident_for_test(b"2:05", sz, 1));
+        nj_gfx::text::reset_prewarm_for_test();
+    }
+
+    #[test]
+    fn the_remaining_clock_prewarms_the_label_with_the_finish_time() {
+        let _g = nj_base::testlock::serial();
+        nj_gfx::text::reset_prewarm_for_test();
+        let finish = 68_400;
+        let time = crate::ui::fmt::time_of_day(finish, crate::ui::fmt::local_offset_s(finish));
+        let label = nj_platform::i18n::msg::widgets_player_remaining_and_finish("-0:36", &time);
+        ClockWarm::default().queue(83_400_000_000, 120_000_000_000, Some(finish));
+        while nj_gfx::text::prewarm_pending() {
+            crate::ui::panel_motion::PanelMotion::drain_queued_text_for_test();
+        }
+        assert!(nj_gfx::text::prewarm_resident_for_test(label.as_bytes(), theme::size::CAPTION, 0));
         nj_gfx::text::reset_prewarm_for_test();
     }
 
@@ -2660,7 +2713,7 @@ mod tests {
     }
 
     fn readout_of(e: &crate::player::ErrorShape) -> FailureReadout {
-        let cx = crate::player::FailureContext { forced: true, can_retry: true, repair_idle: true };
+        let cx = crate::player::FailureContext { forced: true, direct_play_disabled: false, can_retry: true, repair_idle: true };
         FailureReadout::of(e, crate::player::failure_actions(e.kind, cx), "0.7.0 · webOS 4.5 · code".into())
     }
 
@@ -2703,23 +2756,27 @@ mod tests {
         assert!(FOOTER_TOP + line_box < SCR_H - theme::space::XL + 1.0);
     }
 
-    /// **Every row fits the screen, in every shipped language**: the longest row each kind can
-    /// draw, measured with the device's advances, stays inside the read-out's width.
+    /// **Every row fits the screen, in every shipped language**: every distinct row the failure
+    /// table can produce (`every_failure_row`), measured with the device's advances, stays inside
+    /// the read-out's width.
     #[test]
     fn every_failure_row_fits_the_screen_in_every_language() {
         use nj_base::fontcov::advances::ShippedMeasure;
         use crate::ui::fit::HEADROOM;
         use nj_platform::i18n::{language_on_this_thread_for_test, Preference};
         use crate::player::FailureAction as A;
-        let rows: [&[A]; 3] = [
-            &[A::PlayAutomatically, A::TryAgain, A::Back],
-            &[A::TryAgain, A::ChangeQuality, A::Back],
-            &[A::Repair, A::Back],
-        ];
+        // Every row the table can produce (the distinct ones), so a change to `failure_actions` is width-checked.
+        let mut rows: Vec<Vec<A>> = Vec::new();
+        for (_, _, row) in crate::player::every_failure_row() {
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+        assert!(rows.contains(&vec![A::PlayAutomatically, A::ChangeQuality, A::Back]), "the Disabled refusal row is enumerated");
         let mut out = Vec::new();
         for language in [Preference::En, Preference::Es, Preference::Be, Preference::Ru] {
             let _guard = language_on_this_thread_for_test(language);
-            for row in rows {
+            for row in &rows {
                 let labels: Vec<&'static std::ffi::CStr> = row.iter().map(|a| failure_action_label(*a)).collect();
                 let o = StatusOverlay::new(Rect::FULL, c"", StatusKind::Failed).page(crate::ui::icons::Icon::Alert).reason(c"x").row(&labels);
                 let frames = o.row_frames_measured(&ShippedMeasure);

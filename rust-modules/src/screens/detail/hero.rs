@@ -532,10 +532,6 @@ pub(crate) fn hero_credit(d: &Detail) -> Option<(&'static str, Vec<&str>)> {
     (!names.is_empty()).then_some((nj_platform::i18n::msg::browse_detail_directed_by(), names))
 }
 
-pub(crate) fn has_people(d: &Detail) -> bool {
-    !d.cast.is_empty() || hero_credit(d).is_some()
-}
-
 pub(crate) fn draw_people(p: Painter, d: &Detail, button_y: f32, measure: &dyn Measure) {
     use crate::ui::detail_layout::PEOPLE_W;
     let x = crate::ui::consts::SCR_W - crate::ui::consts::MARGIN_X - PEOPLE_W;

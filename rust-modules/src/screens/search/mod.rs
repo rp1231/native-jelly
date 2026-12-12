@@ -30,9 +30,11 @@ use draft::Draft;
 
 const FIELD: u32 = 1;
 const CLEAR: u32 = 2;
+const RETRY: u32 = 3;
 const FIELD_GROUP: GroupId = GroupId(0x5345_4100);
 const RECENTS_GROUP: GroupId = GroupId(0x5345_4101);
 const CLEAR_GROUP: GroupId = GroupId(0x5345_4102);
+const RETRY_GROUP: GroupId = GroupId(0x5345_4103);
 const STRIP: GroupId = crate::ui::containers::tabs::STRIP;
 /// The alpha at or under which the owner annotation is invisible: the renderer draws no run
 /// below it, and the instance swaps the word it holds only there — so a handle never changes
@@ -41,7 +43,7 @@ pub(super) const OWNER_FLOOR: f32 = 0.02;
 const BLINK_MS: u32 = 530;
 const BLINK_US: u32 = BLINK_MS * 1000;
 
-pub(crate) const SHAPE: &str = "SearchScreen{entry:u32,instance:u32,draft:{text:str,caret:u64,profile:u32,pending:bool},mounted:bool,editing:bool,blink_us:u32,hot:Spring,scroll:Spring,scroll_target:f32,next_elem:u32,query_gen:u32,recent_clear_pending:bool,content_dirty:bool,fade:Xfade,ground:PageGround,owner_row:Option<u64>,owner:str,owner_alpha:Spring,restored:Option<SearchMemory>,keys:[SearchKey],recents:[u32],rows:[{kind:u32,group:u32,elems:[u32],motion:CardRow}]}";
+pub(crate) const SHAPE: &str = "SearchScreen{entry:u32,instance:u32,draft:{text:str,caret:u64,profile:u32,pending:bool},mounted:bool,editing:bool,blink_us:u32,hot:Spring,scroll:Spring,scroll_target:f32,next_elem:u32,query_gen:u32,recent_clear_pending:bool,faulted:bool,content_dirty:bool,fade:Xfade,ground:PageGround,owner_row:Option<u64>,owner:str,owner_alpha:Spring,restored:Option<SearchMemory>,keys:[SearchKey],recents:[u32],rows:[{kind:u32,group:u32,elems:[u32],motion:CardRow}]}";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Identity {
@@ -248,6 +250,14 @@ impl SearchScreen {
             self.keyboard(!self.editing, true, fx);
             return Handled::Yes;
         }
+        if elem == RETRY && self.faulted() {
+            self.store(SearchCmd::Retry {
+                profile_generation: self.draft.profile(),
+                query_gen: self.query_gen,
+            }, fx);
+            self.reseat(FocusTarget::Elem(self.key(FIELD)), fx);
+            return Handled::Yes;
+        }
         if elem == CLEAR && !self.recents.is_empty() {
             self.store(SearchCmd::ClearRecents { profile_generation: self.draft.profile() }, fx);
             self.recent_clear_pending = true; self.recents.clear();
@@ -444,6 +454,7 @@ impl SearchScreen {
         match elem {
             Some(FIELD) => ("Field", -1, -1, -1, false),
             Some(CLEAR) => ("Clear", -1, -1, -1, false),
+            Some(RETRY) => ("Retry", -1, -1, -1, false),
             Some(elem) if self.recents.contains(&elem) => {
                 let index = self.recents.iter().position(|e| *e == elem).unwrap_or(0);
                 ("Recents", -1, -1, index as i64, false)
@@ -476,12 +487,20 @@ impl SearchScreen {
     /// `.min` is needed to reproduce the number.
     pub(crate) fn recents_shown(&self) -> usize { self.recents.len() }
 
+    fn faulted(&self) -> bool {
+        !self.draft.pending() && self.publication.as_ref().is_some_and(|snapshot|
+            snapshot.view().state() == crate::search::State::Failed)
+    }
+
     fn first_content(&self) -> Option<GroupId> {
-        if !self.recents.is_empty() { Some(RECENTS_GROUP) } else { self.rows.first().map(|row| row.group) }
+        if self.faulted() { Some(RETRY_GROUP) }
+        else if !self.recents.is_empty() { Some(RECENTS_GROUP) }
+        else { self.rows.first().map(|row| row.group) }
     }
     fn elem_at(&self, group: GroupId, index: usize) -> Option<u32> {
         if group == FIELD_GROUP { return (index == 0).then_some(FIELD); }
         if group == CLEAR_GROUP { return (!self.recents.is_empty() && index == 0).then_some(CLEAR); }
+        if group == RETRY_GROUP { return (self.faulted() && index == 0).then_some(RETRY); }
         if group == RECENTS_GROUP {
             return self.recents.get(index).copied();
         }
@@ -490,6 +509,7 @@ impl SearchScreen {
     fn index(&self, elem: u32) -> Option<(GroupId, usize)> {
         if elem == FIELD { return Some((FIELD_GROUP, 0)); }
         if elem == CLEAR && !self.recents.is_empty() { return Some((CLEAR_GROUP, 0)); }
+        if elem == RETRY && self.faulted() { return Some((RETRY_GROUP, 0)); }
         if let Some(i) = self.recents.iter().position(|key| *key == elem) { return Some((RECENTS_GROUP, i)); }
         self.rows.iter().find_map(|row| row.elems.iter().position(|key| *key == elem).map(|i| (row.group, i)))
     }
@@ -576,6 +596,10 @@ impl<H: SearchLike> Focusable<H> for SearchScreen {
     fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
         let field = Rect::new(layout::FIELD.x, layout::FIELD.y - self.scroll_target, layout::FIELD.w, layout::FIELD.h);
         out.push(group(FIELD_GROUP, GroupKind::Row { wrap: false }, 1, field, ElemKind::Bare, Seat::First));
+        if let Some(retry) = self.place(&RETRY, cx, At::SpringTarget) {
+            out.push(group(RETRY_GROUP, GroupKind::Row { wrap: false }, 1,
+                retry.rect, ElemKind::Control, Seat::First));
+        }
         if !self.recents.is_empty() {
             out.push(group(RECENTS_GROUP, GroupKind::Column, self.recents.len(),
                 layout::recent(0, self.scroll_target), ElemKind::Bare, Seat::Remembered));
@@ -604,6 +628,7 @@ impl<H: SearchLike> Focusable<H> for SearchScreen {
         let scroll = if at == At::Drawn { self.scroll.pos } else { self.scroll_target };
         let rect = if group == FIELD_GROUP { Rect::new(layout::FIELD.x, layout::FIELD.y - scroll, layout::FIELD.w, layout::FIELD.h) }
         else if group == CLEAR_GROUP { layout::clear(self.recents.len(), scroll, cx.measure) }
+        else if group == RETRY_GROUP { render::failed_overlay(self.editing, scroll).action_frame_measured(cx.measure)? }
         else if group == RECENTS_GROUP { layout::recent(index, scroll) }
         else { self.row_rect(self.rows.iter().position(|row| row.group == group)?, index, at) };
         let painted = if at == At::Drawn {
@@ -680,7 +705,7 @@ impl LogicalState for SearchScreen {
         c.bool(self.mounted).bool(self.editing).u32(self.blink_us);
         for spring in [&self.hot, &self.scroll] { c.f32(spring.pos).f32(spring.vel); }
         c.f32(self.scroll_target).u32(self.next_elem).u32(self.query_gen)
-            .bool(self.recent_clear_pending).bool(self.content_dirty);
+            .bool(self.recent_clear_pending).bool(self.faulted()).bool(self.content_dirty);
         self.fade.write(c);
         self.ground.write_motion(c);
         c.option(self.owner_row, |c, row| { c.u64(row as u64); });

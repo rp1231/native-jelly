@@ -10,6 +10,13 @@ pub mod window;
 use std::os::raw::c_void;
 use std::sync::OnceLock;
 
+/// Sample the system wall clock for display. Logical time comes from the frame clock.
+pub fn unix_now_s() -> Option<i64> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(elapsed.as_secs()).ok()
+}
+
 /// What the platform's settings service said about the locale. i18n owns the parse and the log lines.
 #[cfg_attr(any(feature = "hostsim", test, feature = "test-support"), allow(dead_code))] // Reply/Unavailable: TV arm only
 pub enum LocaleReply { NoPlatform, Unavailable, Reply(String) }

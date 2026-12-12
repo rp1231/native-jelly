@@ -88,6 +88,19 @@ impl ListingSnapshot {
         self
     }
 
+    /// The listing ordered by `key` alone, as a section whose menu offers only that sort.
+    #[cfg(test)]
+    pub(crate) fn with_sort(mut self, key: &str, descending: bool) -> Self {
+        if let Some(data) = &mut self.data {
+            data.sorts = Arc::new(vec![SortEntry {
+                desc_key: String::new(), key: key.into(), title: key.into(), default_desc: false,
+            }]);
+            data.sort_idx = 0;
+            data.sort_desc = descending;
+        }
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_library_type(mut self, library_type: super::LibraryType) -> Self {
         if let Some(data) = &mut self.data {
@@ -235,12 +248,13 @@ impl<'a> ListingView<'a> {
     pub(crate) fn library_type(self) -> super::LibraryType {
         self.0.data.as_ref().map_or(super::LibraryType::default(), |s| s.library_type)
     }
+    /// What this listing's rail describes in its current order (see [`super::rail_sort`]).
+    pub(crate) fn rail_sort(self) -> Option<crate::catalog::RailSort> {
+        let data = self.0.data.as_ref()?;
+        super::rail_sort(&data.sorts, data.sort_idx, data.sort_desc, data.library_type)
+    }
     pub(crate) fn rail_available(self) -> bool {
         self.id().is_some()
-            && self
-                .sorts()
-                .get(self.sort_index())
-                .is_none_or(|s| s.key == "titleSort" && !self.sort_desc())
             && self.letters().len() > 1
     }
     pub(crate) fn letter_start(self, index: usize) -> usize {

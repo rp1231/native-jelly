@@ -468,6 +468,10 @@ where
         self.input.hit.front()
     }
 
+    pub(crate) fn system_keyboard_up(&self) -> bool {
+        self.input.keyboard
+    }
+
     /// The input owner this frame: the television keyboard when it is up, else the tree's.
     fn owner(&self) -> InputOwner {
         if self.input.keyboard {

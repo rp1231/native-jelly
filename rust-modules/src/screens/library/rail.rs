@@ -1,8 +1,7 @@
 //! Fixed-band rail owned by MasterDetail. Only Input owns its focused/remembered letter.
 use std::ffi::CString;
 use super::identity::{KeyRegistry, KeyRegion, region_of_elem};
-use super::layout::{rail_geom, rail_scroll_target, MAX_LETTERS, RAIL_CAP_PAD, RAIL_PITCH, RAIL_TRACK_W};
-use crate::screens::registry::{LibraryIdentity, LibraryLike, LibrarySectionIdentity};
+use super::layout::{rail_geom, rail_scroll_target, rail_track, MAX_LETTERS, RAIL_CAP_PAD, RAIL_FOCUS_H, RAIL_FOCUS_INSET, RAIL_PITCH, RAIL_TRACK_R};use crate::screens::registry::{LibraryIdentity, LibraryLike, LibrarySectionIdentity};
 use crate::ui::consts::K_SCROLL;
 use crate::ui::frame::Budget;
 use nj_machine::machine::{Canon, Cx, EntryId, FocusKey, GroupId};
@@ -20,6 +19,12 @@ pub(super) struct RailPart {
     scroll: Spring,
     scroll_target: f32,
     alpha: Spring,
+}
+
+/// The listing's rail is one of bands (a value sort's ladder) rather than of letters; the grid
+/// reserves the wider track for it from the sort alone, before the bands themselves arrive.
+pub(super) fn banded(view: crate::stores::browse::ListingView<'_>) -> bool {
+    view.rail_sort().is_some_and(|sort| sort != crate::catalog::RailSort::Title)
 }
 
 impl RailPart {
@@ -54,13 +59,18 @@ impl RailPart {
         self.elems.clear(); self.labels.clear(); self.starts.clear();
         if view.total() <= 0 || !view.rail_available() { self.clear_projection(); return; }
         let section = LibrarySectionIdentity { sid: id.sid, key: id.section };
+        let banded = banded(view);
+        let mut seen = std::collections::HashMap::new();
         for (index, (label, _)) in view.letters().iter().take(MAX_LETTERS).enumerate() {
+            let occurrence = seen.entry(label).or_insert(0);
+            let identity = if *occurrence == 0 { label.clone() } else { format!("{label}\0{occurrence}") };
+            *occurrence += 1;
             self.starts.push(view.letter_start(index));
-            self.elems.push(keys.register(LibraryIdentity::Rail { section: section.clone(), label: label.clone() }, self.group, index));
+            self.elems.push(keys.register(LibraryIdentity::Rail { section: section.clone(), label: identity }, self.group, index));
             self.labels.push(CString::new(label.as_str()).unwrap_or_default());
         }
-        let (y, cx, height, max) = rail_geom(self.elems.len());
-        self.rect = Rect::new(cx - RAIL_TRACK_W * 0.5, y, RAIL_TRACK_W, height);
+        let (y, _, height, max) = rail_geom(self.elems.len());
+        self.rect = rail_track(y, height, banded);
         self.scroll_target = self.scroll_target.clamp(0.0, max);
     }
 
@@ -103,7 +113,7 @@ impl RailPart {
             At::Drawn => self.scroll.pos,
             At::SpringTarget => rail_scroll_target(self.scroll.pos, index, self.elems.len()),
         };
-        Rect::new(self.rect.x, self.rect.y + index as f32 * RAIL_PITCH - scroll, RAIL_TRACK_W, RAIL_PITCH)
+        Rect::new(self.rect.x, self.rect.y + index as f32 * RAIL_PITCH - scroll, self.rect.w, RAIL_PITCH)
     }
 
     fn letter_alpha(&self, index: usize) -> f32 {
@@ -131,7 +141,7 @@ impl RailPart {
         if self.elems.is_empty() || (!self.in_region(f.cx) && self.alpha.pos <= 0.01) { return; }
         let p = f.painter.alpha(f.page_alpha * self.alpha.pos);
         let track = Rect::new(self.rect.x, self.rect.y - RAIL_CAP_PAD, self.rect.w, self.rect.h + 2.0 * RAIL_CAP_PAD);
-        p.rect_sheened(track, RAIL_TRACK_W * 0.5, theme::scrim_black(0.30), theme::scrim_black(0.40));
+        p.rect_sheened(track, RAIL_TRACK_R, theme::scrim_black(0.30), theme::scrim_black(0.40));
         let _clip = (rail_geom(self.elems.len()).3 > 0.5).then(|| f.clip(p, self.rect));
         let current = grid_index.map(|index| self.letter_for_item(index));
         for (index, label) in self.labels.iter().enumerate() {
@@ -141,8 +151,9 @@ impl RailPart {
             let slot = self.slot(index, At::Drawn);
             let focused = f.focus.current == Some(FocusKey { entry: self.entry, elem: self.elems[index] });
             let ink = if focused {
-                let disc = Rect::new(slot.cx() - 19.0, slot.cy() - 19.0, 38.0, 38.0);
-                q.rect(disc, 19.0, crate::ui::ACCENT, crate::ui::ACCENT, 0.0);
+                let pill = Rect::new(slot.x + RAIL_FOCUS_INSET, slot.cy() - RAIL_FOCUS_H * 0.5,
+                    slot.w - 2.0 * RAIL_FOCUS_INSET, RAIL_FOCUS_H);
+                q.rect(pill, RAIL_FOCUS_H * 0.5, crate::ui::ACCENT, crate::ui::ACCENT, 0.0);
                 crate::ui::ACCENT_INK
             } else if current == Some(index) { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
             crate::ui::label::Label::new(label.as_ptr(), theme::size::CAPTION, ink).bold()
@@ -193,6 +204,7 @@ impl<H: LibraryLike> Part<H> for RailPart {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::layout::RAIL_TRACK_W;
 
     fn model() -> RailPart {
         let mut rail = RailPart::new(EntryId(1), GroupId(2));

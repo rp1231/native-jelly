@@ -91,6 +91,16 @@ const _: () = assert!(about::ABOUT_ELEM_RANGE_END == extras::EXTRAS_ELEM_RANGE_S
 const _: () = assert!(extras::EXTRAS_ELEM_RANGE_END == collection::COLLECTION_ELEM_RANGE_START);
 const _: () = assert!(collection::COLLECTION_ELEM_RANGE_END <= FIRST_ITEM_ELEM);
 
+const RETRY_ELEM: u32 = hero::HERO_ELEM_RANGE_END - 1;
+const RETRY_GROUP: GroupId = GroupId(9);
+
+fn failure_overlay() -> crate::ui::widgets::StatusOverlay<'static> {
+    use crate::ui::widgets::{StatusKind, StatusOverlay};
+    StatusOverlay::new(Rect::FULL, nj_platform::i18n::msg::browse_home_failed_c(), StatusKind::Failed)
+        .page(crate::ui::icons::Icon::ServerBadgeMinus)
+        .action(nj_platform::i18n::msg::browse_action_retry_c())
+}
+
 #[derive(Clone)]
 struct RestoreIntent {
     spot: Spot,
@@ -133,15 +143,11 @@ pub(crate) struct DetailScreen {
     preview_prose: f32,
     preview_synopsis: f32,
     preview_chrome: f32,
-    /// The hero scrim/wedge strength — chases `view.field` (1.0 idle, `PREVIEW_FIELD` once a
+    /// The hero vignette strength — chases `view.field` (1.0 idle, `PREVIEW_FIELD` once a
     /// picture is up) and eases to 0.0 once full-trailer mode owns the screen, where the page has
     /// no ink left up there to protect and the transport brings its own scrim at the bottom.
     preview_field: f32,
-    /// The bottom-anchored base scrim's own alpha multiplier — 1.0 normal (leaves
-    /// `detail_layout::base_scrim_a`'s own scroll-driven value untouched), eased to 0.0 in
-    /// full-trailer mode for the same reason as the wedge above.
-    /// A separate scalar from [`preview_field`](Self::preview_field): that one drives the corner
-    /// wedge, this one the bottom gradient — distinct layers per `draw_backdrop`.
+    /// The footer shade eases away as the trailer is promoted to full screen.
     preview_base_scrim: f32,
     /// 0 = full hero position/size, 1 = fully collapsed to the top-left compact spot while a
     /// trailer plays in the background. A geometric transform, so it is a critically-damped
@@ -996,7 +1002,12 @@ impl DetailScreen {
         Self::section_block_h(section, d, measure) + self.band_open(section)
     }
 
+    fn failed(&self, meta: crate::metadata::MetadataView<'_>) -> bool {
+        self.detail(meta).is_none() && meta.detail_request_status(self.sid, &self.rk) == Some(false)
+    }
+
     fn locate(&self, elem: u32, meta: crate::metadata::MetadataView<'_>) -> Option<Located> {
+        if self.failed(meta) { return None; }
         self.locate_with(elem, self.detail(meta).is_some(), self.tracks_available(meta))
     }
 
@@ -1131,6 +1142,19 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Focusable<H> for D
     fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
         let meta = H::metadata(cx);
         let measure = cx.measure;
+        if self.failed(meta) {
+            out.push(GroupSpec {
+                id: RETRY_GROUP,
+                kind: GroupKind::Row { wrap: false },
+                seat: Seat::First,
+                reachable: AxisMask::BOTH,
+                edge: [EdgeRule::Stop; 4],
+                extent: failure_overlay().action_frame_measured(measure).unwrap_or(Rect::FULL),
+                len: 1,
+                elem: ElemKind::Control,
+            });
+            return;
+        }
         let set = self.hero_set(meta);
         let widths = hero::hero_widths(
             cx.measure,
@@ -1302,6 +1326,7 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Focusable<H> for D
 
     fn group_of(&self, key: &u32, cx: &Cx<'_, H>) -> Option<GroupId> {
         let meta = H::metadata(cx);
+        if *key == RETRY_ELEM { return self.failed(meta).then_some(RETRY_GROUP); }
         let located = self.locate(*key, meta)?;
         self.valid(located, meta).then(|| located.group())
     }
@@ -1375,6 +1400,10 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Focusable<H> for D
     fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         let meta = H::metadata(cx);
         let measure = cx.measure;
+        if *key == RETRY_ELEM && self.failed(meta) {
+            let rect = failure_overlay().action_frame_measured(measure)?;
+            return Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(0) });
+        }
         let located = self.locate(*key, meta).filter(|l| self.valid(*l, meta))?;
         let d = self.detail(meta);
         let vertical = if at == At::Drawn {
@@ -1499,6 +1528,8 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Focusable<H> for D
 
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
         let meta = H::metadata(cx);
+        if self.failed(meta) { return FocusKey { elem: RETRY_ELEM, ..want }; }
+        if want.elem == RETRY_ELEM { return FocusKey { elem: hero::ELEM_PLAY, ..want }; }
         // Full-trailer mode narrows the hero row to its Play anchor, and this must be the
         // FIRST check in the function: the return_pending/restore_intent short-circuit below and
         // restore_focus() can each hand back a hero elem without knowing about full-trailer mode,
@@ -1583,6 +1614,7 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Focusable<H> for D
     }
 
     fn seat(&self, group: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<u32> {
+        if group == RETRY_GROUP { return FocusKey { entry: self.entry, elem: RETRY_ELEM }; }
         let measure = cx.measure;
         let meta = H::metadata(cx);
         let d = self.detail(meta);
@@ -2145,6 +2177,25 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Screen<H> for Deta
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
         let meta = H::metadata(f.cx);
         self.spot_facts = SpotFacts::of(self, meta);
+        if self.failed(meta) {
+            nj_gfx::gfx::frame_clear(theme::CLEAR_RGB.0, theme::CLEAR_RGB.1, theme::CLEAR_RGB.2);
+            let key = FocusKey { entry: self.entry, elem: RETRY_ELEM };
+            failure_overlay().focused(f.focus.current == Some(key))
+                .draw_measured(&Env::inert(), f.painter, f.measure);
+            if f.records_stops() {
+                if let Some(placed) = self.place(&key.elem, f, At::Drawn) {
+                    f.stop(f.painter, Stop {
+                        key,
+                        rect: placed.rect,
+                        rest_rect: placed.rest_rect,
+                        clip: placed.clip,
+                        hover: Hover::Focus,
+                        activate: Activate::Press,
+                    });
+                }
+            }
+            return;
+        }
         let measure = f.cx.measure;
         let _layout = self.pin_layout(meta, measure);
         let preview = crate::player::preview::view();
@@ -2422,40 +2473,20 @@ impl DetailScreen {
             tint: theme::with_a(theme::dim(theme::TINT_WHITE, 1.0 - sf * 0.55), art_alpha),
         };
         let visible = hero_alpha(self.scroll.pos, HERO_FADE);
-        // The atmospheric ramp: nothing above the scrim's top, one straight stop to its foot.
-        let ramp = (visible > 0.01).then(|| {
-            let y0 = crate::ui::widgets::HERO_BASE_SCRIM_Y0;
-            let foot = crate::ui::detail_layout::base_scrim_a(crate::ui::consts::SCR_H, visible)
-                * self.preview_base_scrim;
-            let h = crate::ui::consts::SCR_H;
-            crate::ui::widgets::WashRamp { ink: theme::scrim(1.0), stops: [(y0, 0.0), (h, foot), (h, foot)] }
-        });
-        // The still dissolves over its ground while the page scrolls, so where the ground is drawn
-        // the ground, the still and the ramp are one pass (`AmbientWash::draw_ground`).
-        let ramp_in_ground = if keyed_ground_over_plane(preview.picture, texture, art_alpha, ground_flat) {
-            self.ground.draw_ground(p, Rect::FULL, Some(art), ramp)
+        let strength = if preview.picture || texture != 0 { visible } else { 0.0 };
+        let shade = crate::ui::landing_hero::detail_shade(
+            strength,
+            self.preview_field,
+            self.preview_base_scrim,
+            self.preview_logo.pos,
+        );
+        if keyed_ground_over_plane(preview.picture, texture, art_alpha, ground_flat) {
+            self.ground.draw_ground(p, Rect::FULL, Some(art), shade);
         } else {
             if texture != 0 {
                 p.tex_uv(art.tex, art.uv, art.rect, 0.0, art.tint);
             }
-            false
-        };
-        if let Some(ramp) = ramp.filter(|_| !ramp_in_ground) {
-            let y0 = ramp.stops[0].0;
-            p.rect(
-                Rect::new(0.0, y0, crate::ui::consts::SCR_W, crate::ui::consts::SCR_H - y0),
-                0.0,
-                theme::scrim(0.0),
-                theme::scrim(ramp.stops[1].1),
-                0.0,
-            );
-        }
-        if visible > 0.01 {
-            crate::ui::widgets::hero_scrim(
-                p,
-                visible * self.preview_field,
-                d.is_some_and(hero::has_people),
-            );
+            p.vignette(Rect::FULL, shade);
         }
         if self.scroll.pos > 0.0 && preview.picture {
             let a = (self.scroll.pos / crate::player::preview::COVER_SCROLL).clamp(0.0, 1.0);
@@ -2522,7 +2553,7 @@ impl DetailScreen {
         // nothing there vanish and come back under a playing preview.
         let prose = p.alpha(self.preview_chrome * self.preview_prose);
         if let Some(d) = d {
-            self.draw_identity_line(prose, d, chain.meta_y, cx.measure);
+            self.draw_identity_line(prose, d, chain.meta_y, crate::route::detail_presents_dolby_vision(d), cx.measure);
             self.draw_ratings(prose, d, chain.ratings_y, cx.measure);
         }
         if !synopsis.is_empty() {
@@ -2555,7 +2586,17 @@ impl DetailScreen {
         );
     }
 
-    fn draw_identity_line(&self, p: Painter, d: &Detail, y: f32, measure: &dyn nj_machine::machine::Measure) {
+    /// `dolby_vision` is whether Play would PRESENT the video as Dolby Vision
+    /// ([`crate::route::detail_presents_dolby_vision`]), not whether the file carries it: a set or
+    /// route that plays only the HDR base layer reads "HDR".
+    fn draw_identity_line(
+        &self,
+        p: Painter,
+        d: &Detail,
+        y: f32,
+        dolby_vision: bool,
+        measure: &dyn nj_machine::machine::Measure,
+    ) {
         let ordinal = (d.kind == "episode" && d.season > 0 && d.index > 0)
             .then(|| crate::ui::fmt::episode_ordinal(d.season, d.index))
             .unwrap_or_default();
@@ -2599,6 +2640,10 @@ impl DetailScreen {
                 crate::ui::widgets::BadgeStyle::Filled,
                 measure,
             ) + theme::space::XS;
+        }
+        if let Some(range) = crate::ui::fmt::dynamic_range(d.hdr, dolby_vision) {
+            x += crate::ui::widgets::keyline_chip(p, x, cy, range, theme::TEXT_SECONDARY, measure)
+                + theme::space::XS;
         }
         for (present, label) in [
             (!d.subs.is_empty(), nj_platform::i18n::msg::widgets_badge_cc()),
@@ -3263,12 +3308,10 @@ impl DetailScreen {
             }
             (DetailRefreshPhase::None, _) => {}
         }
-        if self.detail(meta).is_none() && meta.detail_request_status(self.sid, &self.rk) == Some(false) {
+        if self.failed(meta) {
             self.restore_intent = None;
             self.return_pending = false;
-            // Nothing draws without a detail but the hero, which is faded out once scrolled, and
-            // `reveal_focus` holds off without one: a body that kept its scroll through
-            // `restore_memory` would sit on the backdrop alone.
+            // The retry starts the ordinary loading hero at the top of the page.
             self.scroll_target = 0.0;
             return;
         }
@@ -3476,7 +3519,7 @@ impl DetailScreen {
             self.restore_intent = None;
             self.return_pending = false;
         }
-        if !loaded {
+        if !loaded && !self.failed(meta) {
             self.spin_ms = self.spin_phase.advance(t, &mut fx.present());
         }
         if moving || meta.season_loading() {
@@ -3546,7 +3589,7 @@ impl DetailScreen {
         // Synopsis stays through background autoplay and only fades once full-trailer mode takes
         // the whole page off the screen.
         let synopsis_target = if full_trailer { 0.0 } else { 1.0 };
-        // The scrim/wedge strength: `view.field` normally (1.0 idle, `PREVIEW_FIELD` once a
+        // The vignette strength: `view.field` normally (1.0 idle, `PREVIEW_FIELD` once a
         // picture is up, protecting the logo+synopsis), and NOTHING in full-trailer mode — the
         // page keeps no ink up there to protect, and the trailer's own transport brings the only
         // scrim the state needs (`player_hud::draw_scrim`, at the bottom, under the playbar).
@@ -3835,6 +3878,13 @@ impl DetailScreen {
 
     fn activate<H: ContentLike + crate::screens::registry::MetadataLike>(&mut self, elem: u32, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
         let meta = H::metadata(cx);
+        if elem == RETRY_ELEM && self.failed(meta) {
+            fx.push(Fx::App(AppFx::Store(
+                StoreId::Metadata,
+                StoreCmd::Metadata(MetadataCmd::RequestDetail { sid: self.sid, rk: self.rk.clone() }),
+            )));
+            return;
+        }
         let local = self.locate(elem, meta).and_then(Located::local_key).unwrap_or(elem);
         match self.locate(elem, meta) {
             Some(Located::Hero(ctl)) => self.activate_hero(ctl, cx, fx, meta),

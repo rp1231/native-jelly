@@ -12,7 +12,7 @@ use super::{convert, ids, seat, url};
 use crate::http::Method;
 use crate::catalog::collections::CollectionOutcome;
 use crate::catalog::{
-    Client, Hub, LibrarySection, MediaContainer, Meta, MetaType, Metadata, SectionQuery,
+    Client, Hub, LibrarySection, MediaContainer, Meta, MetaType, Metadata, RailSort, SectionQuery,
     SortOption, Tag,
 };
 use serde::de::DeserializeOwned;
@@ -134,11 +134,13 @@ pub(crate) fn sort_by(plex_sort: &str) -> (String, &'static str) {
         let mapped: &[&str] = match key {
             "titleSort" | "title" => &["SortName"],
             "addedAt" => &["DateCreated"],
-            "originallyAvailableAt" | "year" => &["PremiereDate", "ProductionYear"],
+            "originallyAvailableAt" => &["PremiereDate", "ProductionYear"],
+            "year" => &["ProductionYear"],
             "audienceRating" => &["CommunityRating"],
             "rating" => &["CriticRating"],
             "lastViewedAt" => &["DatePlayed"],
             "viewCount" => &["PlayCount"],
+            "unplayed" => &["IsUnplayed"],
             "duration" => &["Runtime"],
             "random" => &["Random"],
             "showOrder" => &["SeriesSortName", "ParentIndexNumber", "IndexNumber"],
@@ -181,9 +183,11 @@ fn sort_menu(jf_type: &str) -> Meta {
         sort_option("titleSort", "Title", "asc"),
         sort_option("addedAt", "Date Added", "desc"),
         sort_option("originallyAvailableAt", "Release Date", "desc"),
+        sort_option("year", "Release Year", "desc"),
         sort_option("audienceRating", "Rating", "desc"),
         sort_option("lastViewedAt", "Last Played", "desc"),
         sort_option("duration", "Duration", "desc"),
+        sort_option("unplayed", "Unplayed", "desc"),
     ]);
     Meta { types: vec![MetaType { active: 1, sort }] }
 }
@@ -432,6 +436,22 @@ impl<'a> Jf<'a> {
     pub fn section_page(&self, q: &SectionQuery) -> Option<JfPage> {
         let section_guid = ids::guid_of(q.section_key)?;
         let jf_type = self.section_type(&section_guid, q.filters);
+        let b = Self::listing_query(q, &section_guid, jf_type)
+            .s("Fields", if jf_type == "Episode" { PLAYABLE_FIELDS } else { LIST_FIELDS })
+            .s("ImageTypeLimit", "1")
+            .s("EnableImageTypes", "Primary,Backdrop,Logo,Thumb")
+            .i("StartIndex", q.start)
+            .i("Limit", q.size);
+        let r = self.items(b)?;
+        Some(JfPage {
+            items: r.items,
+            total: r.total_record_count,
+            start: r.start_index,
+            meta: q.include_meta.then(|| sort_menu(jf_type)),
+        })
+    }
+
+    fn listing_query(q: &SectionQuery, section_guid: &str, jf_type: &str) -> Q {
         let (sort, order) = sort_by(if q.sort.is_empty() {
             match jf_type { "Episode" => "showOrder", "Season" => "seasonOrder", _ => "titleSort" }
         } else {
@@ -442,23 +462,47 @@ impl<'a> Jf<'a> {
             .b("Recursive", true)
             .s("SortBy", &sort)
             .s("SortOrder", order)
-            .s("Fields", if jf_type == "Episode" { PLAYABLE_FIELDS } else { LIST_FIELDS })
-            .s("ImageTypeLimit", "1")
-            .s("EnableImageTypes", "Primary,Backdrop,Logo,Thumb")
-            .b("EnableTotalRecordCount", true)
-            .i("StartIndex", q.start)
-            .i("Limit", q.size);
+            .b("EnableTotalRecordCount", true);
         if jf_type != "BoxSet" {
-            b = b.s("ParentId", &section_guid);
+            b = b.s("ParentId", section_guid);
         }
-        let b = with_listing_filters(b, q.filters);
-        let r = self.items(b)?;
-        Some(JfPage {
-            items: r.items,
-            total: r.total_record_count,
-            start: r.start_index,
-            meta: q.include_meta.then(|| sort_menu(jf_type)),
-        })
+        with_listing_filters(b, q.filters)
+    }
+
+    /// Read the same ordered listing with only the fields the rail needs. Derive offsets from the
+    /// rows the server actually sorted, including rows with a missing sort value.
+    pub(crate) fn section_rail(&self, query: &SectionQuery<'_>, band: RailSort) -> Option<MediaContainer> {
+        const PAGE_SIZE: i64 = 512;
+        const MAX_ITEMS: i64 = 32_768;
+        let section_guid = ids::guid_of(query.section_key)?;
+        let jf_type = self.section_type(&section_guid, query.filters);
+        let user_data = matches!(band, RailSort::Unplayed | RailSort::Plays | RailSort::DatePlayed);
+        let mut start = 0;
+        let mut total = None;
+        let mut rows = Vec::new();
+        loop {
+            let result = self.items(Self::listing_query(query, &section_guid, jf_type)
+                .s("Fields", "SortName,DateCreated")
+                .b("EnableImages", false)
+                .b("EnableUserData", user_data)
+                .i("StartIndex", start)
+                .i("Limit", PAGE_SIZE))?;
+            if !((0..=MAX_ITEMS).contains(&result.total_record_count)
+                && result.start_index == start
+                && total.is_none_or(|n| n == result.total_record_count))
+            {
+                return None;
+            }
+            total = Some(result.total_record_count);
+            for item in &result.items {
+                append_rail_band(&mut rows, rail_band(item, band), 1);
+            }
+            start += result.items.len() as i64;
+            if start == result.total_record_count { break; }
+            if result.items.is_empty() || start > result.total_record_count { return None; }
+        }
+        let rows = calendar_bands(rows, band);
+        Some(MediaContainer { size: rows.len() as i64, directory: rows, ..Default::default() })
     }
 
     pub fn section_directory(&self, section_key: i64, directory: &str, metadata_type: Option<i64>, filters: &[(String, String)]) -> Option<MediaContainer> {
@@ -494,15 +538,7 @@ impl<'a> Jf<'a> {
                     .b("EnableUserData", false), filters))?;
                 let mut out: Vec<LibrarySection> = Vec::new();
                 for it in &r.items {
-                    let name = it.sort_name.as_deref().unwrap_or(&it.name);
-                    let c = name.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('#');
-                    let key = if c.is_ascii_alphabetic() { c.to_string() } else { "#".to_string() };
-                    match out.last_mut() {
-                        Some(last) if last.key == key => last.size += 1,
-                        _ => out.push(LibrarySection {
-                            key: key.clone(), kind: String::new(), title: key, size: 1, ..Default::default()
-                        }),
-                    }
+                    append_rail_band(&mut out, rail_band(it, RailSort::Title), 1);
                 }
                 out
             }
@@ -926,6 +962,94 @@ impl<'a> Jf<'a> {
     }
 }
 
+fn rail_year(date: &str) -> Option<i64> {
+    let year = date.get(..4)?.parse().ok()?;
+    (1800..=2100).contains(&year).then_some(year)
+}
+
+fn rail_band(item: &BaseItemDto, sort: RailSort) -> String {
+    fn date_band(date: Option<&str>) -> Option<String> {
+        let date = date?;
+        let year = rail_year(date)?;
+        let month: u8 = date.get(5..7)?.parse().ok()?;
+        (1..=12).contains(&month).then(|| format!("{year}-{month:02}"))
+    }
+
+    let value = match sort {
+        RailSort::Title => {
+            let name = item.sort_name.as_deref().unwrap_or(&item.name);
+            return name.chars().next().filter(char::is_ascii_alphabetic)
+                .map_or_else(|| "#".into(), |c| c.to_ascii_uppercase().to_string());
+        }
+        RailSort::Rating | RailSort::CriticRating => {
+            let rating = if sort == RailSort::Rating { item.community_rating.map(|n| n * 10.0) } else { item.critic_rating };
+            rating.filter(|n| 0.0 < *n && *n <= 100.0).map(|rating| {
+                [95, 90, 85, 80, 75].into_iter().find(|edge| rating >= f64::from(*edge))
+                    .map_or_else(|| "<75%".into(), |edge| format!("{edge}%"))
+            })
+        }
+        RailSort::Duration => item.run_time_ticks.filter(|ticks| *ticks > 0).map(|ticks| {
+            match super::ticks::to_secs(ticks) / 60 {
+                180.. => "3h+",
+                150..=179 => "2½h",
+                120..=149 => "2h",
+                90..=119 => "1½h",
+                60..=89 => "1h",
+                _ => "<1h",
+            }.into()
+        }),
+        RailSort::Unplayed => item.user_data.as_ref().map(|data| {
+            if data.played { "Played" } else { "Unplayed" }.into()
+        }),
+        RailSort::Plays => item.user_data.as_ref().map(|data| {
+            match data.play_count {
+                10.. => "10+",
+                5..=9 => "5+",
+                3..=4 => "3+",
+                2 => "2",
+                1 => "1",
+                _ => "0",
+            }.into()
+        }),
+        RailSort::DateAdded => date_band(item.date_created.as_deref()),
+        RailSort::DatePlayed => date_band(item.user_data.as_ref().and_then(|data| data.last_played_date.as_deref())),
+        RailSort::ReleaseDate => item.premiere_date.as_deref().and_then(rail_year).map(|year| year.to_string()),
+        RailSort::ReleaseYear => item.production_year.filter(|year| (1800..=2100).contains(year))
+            .map(|year| year.to_string()),
+    };
+    value.unwrap_or_else(|| "–".into())
+}
+
+fn append_rail_band(rows: &mut Vec<LibrarySection>, label: String, count: i64) {
+    match rows.last_mut() {
+        Some(last) if last.title == label => last.size += count,
+        _ => rows.push(LibrarySection {
+            key: label.clone(), title: label, size: count, ..Default::default()
+        }),
+    }
+}
+
+/// Keep months in the newest year present, then years and decades. Compress only adjacent
+/// runs so ascending and descending rails still describe their own listing offsets.
+fn calendar_bands(rows: Vec<LibrarySection>, sort: RailSort) -> Vec<LibrarySection> {
+    if !matches!(sort, RailSort::DateAdded | RailSort::DatePlayed | RailSort::ReleaseDate | RailSort::ReleaseYear) {
+        return rows;
+    }
+    let Some(newest) = rows.iter().filter_map(|row| rail_year(&row.title)).max() else { return rows; };
+    // Single years reach back to a decade's start, so every decade band below is whole.
+    let first_single = (newest - 9) / 10 * 10;
+    let mut bands = Vec::new();
+    for row in rows {
+        let label = match rail_year(&row.title) {
+            Some(year) if year < first_single => format!("{}s", year / 10 * 10),
+            Some(year) if year < newest => year.to_string(),
+            _ => row.title,
+        };
+        append_rail_band(&mut bands, label, row.size);
+    }
+    bands
+}
+
 /// A person search hit as the search shelf's tag row.
 fn person_hit(p: &BaseItemDto) -> Tag {
     Tag {
@@ -1016,6 +1140,18 @@ fn played_after(last: &str, seen: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A decade band holds the whole decade: the years kept one by one run back to the start of
+    /// the decade ten years before the newest, so no "2010s" sits after 2017, 2018 and 2019.
+    #[test]
+    fn calendar_bands_keep_whole_decades() {
+        let rows = ["2026-03", "2019", "2017", "2012", "2010", "2009", "1995"].into_iter()
+            .fold(Vec::new(), |mut rows, label| { append_rail_band(&mut rows, label.into(), 1); rows });
+        let bands: Vec<_> = calendar_bands(rows, RailSort::DateAdded).into_iter()
+            .map(|band| (band.title, band.size)).collect();
+        assert_eq!(bands, [("2026-03", 1), ("2019", 1), ("2017", 1), ("2012", 1), ("2010", 1),
+            ("2000s", 1), ("1990s", 1)].map(|(label, n)| (label.to_string(), n)));
+    }
 
     /// A server with Live TV channels gets an On Now shelf of them; one with none (Live TV off,
     /// no tuner, or a user it is not enabled for) gets no shelf at all.

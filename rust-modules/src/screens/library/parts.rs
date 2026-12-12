@@ -19,7 +19,7 @@ use crate::ui::{Rect, Spring};
 
 use super::identity::KeyRegistry;
 use super::layout::{
-    GridBand, Layout, GRID_RIGHT, MAX_GRID_BANDS,
+    GridBand, Layout, MAX_GRID_BANDS,
 };
 use crate::ui::poster_grid::GridBands;
 
@@ -218,6 +218,18 @@ impl GridPart {
         let spring = self.let_gos.iter().position(|l| l.elem == elem)
             .map(|at| self.let_gos.remove(at).spring).unwrap_or(Spring::at(1.0));
         self.pop = (Some((elem, index)), spring);
+    }
+
+    pub(super) fn release_focus(&mut self) {
+        self.release();
+        self.pop = (None, Spring::at(1.0));
+    }
+
+    pub(super) fn restore_focus(&mut self, index: usize) {
+        let Some(elem) = self.elem_at(index) else { return; };
+        if self.pop.0.is_some_and(|(old, _)| old != elem) { self.release(); }
+        self.let_gos.retain(|released| released.elem != elem);
+        self.pop = (Some((elem, index)), Spring::at(self.layout.style().focus_scale));
     }
 
     fn release(&mut self) {
@@ -550,7 +562,7 @@ impl<H: LibraryLike> Focusable<H> for GridPart {
             seat: Seat::Remembered,
             reachable: AxisMask::BOTH,
             edge: [EdgeRule::Geometric; 4],
-            extent: Rect::new(MARGIN_X, self.target_layout.row_y(0, self.scroll_target), GRID_RIGHT - MARGIN_X, self.target_layout.card_h()),
+            extent: Rect::new(MARGIN_X, self.target_layout.row_y(0, self.scroll_target), self.target_layout.grid_right() - MARGIN_X, self.target_layout.card_h()),
             len: self.elems.len(),
             elem: ElemKind::Card,
         });
@@ -582,7 +594,7 @@ impl<H: LibraryLike> Focusable<H> for GridPart {
         Some(Placed {
             rect,
             rest_rect,
-            clip: Rect::new(MARGIN_X - 32.0, self.layout.grid_clip_top(), GRID_RIGHT - MARGIN_X + 32.0, SCR_H - self.layout.grid_clip_top()),
+            clip: Rect::new(MARGIN_X - 32.0, self.layout.grid_clip_top(), self.layout.grid_right() - MARGIN_X + 32.0, SCR_H - self.layout.grid_clip_top()),
             index: Some(index as u32),
         })
     }

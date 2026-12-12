@@ -162,15 +162,7 @@ impl InfoPanelState {
         let thumb_path = np
             .map(|n| n.thumb.clone())
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                d.map(|x| {
-                    if !x.art.is_empty() {
-                        x.art.clone()
-                    } else {
-                        x.thumb.clone()
-                    }
-                })
-            })
+            .or_else(|| d.map(|detail| metadata::info_art(detail).to_owned()))
             .unwrap_or_default();
         // capability badges come from the PLAYING item's own tracks — `current()` is the show
         // (episode-1 streams) during a show-page episode play, or another item entirely
@@ -189,7 +181,7 @@ impl InfoPanelState {
         let cardbg = theme::PANEL_TOP;
         p.rrect(card, 28.0, 28.0, cardbg);
 
-        // still (16:9), left — the *episode's* thumbnail (or the movie's landscape art). `ch` is sized
+        // Artwork on the left. `ch` is sized
         // so (ch - sh)/2 == pad, giving the still an equal `pad` margin on every side.
         let sw = 320.0f32;
         let sh = 180.0f32;
@@ -206,11 +198,14 @@ impl InfoPanelState {
                 0,
             );
             if t != 0 {
-                // cropped to the 16:9 box, never squashed: a 4:3 still or a movie's art of any
-                // aspect comes back at its own shape (`minSize=1` covers the box, it does not fit it)
                 let still = Rect::new(sx, sy, sw, sh);
-                let uv = still.cover_uv(tw, th, crate::ui::Crop::Centre);
-                p.tex_uv(t, uv, still, 16.0, theme::TINT_WHITE);
+                if th > tw {
+                    p.rrect(still, 16.0, 16.0, theme::CARD_PLACEHOLDER);
+                    p.tex_uv(t, nj_gfx::gfx::UV_FULL, still.contain(tw, th), 16.0, theme::TINT_WHITE);
+                } else {
+                    let uv = still.cover_uv(tw, th, crate::ui::Crop::Centre);
+                    p.tex_uv(t, uv, still, 16.0, theme::TINT_WHITE);
+                }
                 drawn = true;
             }
         }

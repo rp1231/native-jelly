@@ -219,9 +219,10 @@ shows the television's own Home screen, with the app still running (§5.9).
 
 ### 5.1 Splash
 
-A 1920×1080 PNG (`splash.png`), shown by the platform while the app starts. Its black point is
-lifted and its ground is the app's own surface colour, so it matches the first frame the app itself
-draws rather than cutting to it. (LG's guidance is explicit that the splash should not be black.)
+A 1920×1080 PNG (`splash.png`), shown by the platform while the app starts. Its ground is pure
+#000000 so an OLED panel keeps those pixels switched off; only the mark and wordmark light. (LG's
+guidance asks for a splash that is not black, but nothing enforces it and Apple TV's own splash is
+99.5 % black; `docs/distribution.md` §10.2.)
 
 ### 5.2 Sign in
 
@@ -276,14 +277,16 @@ pad back to the roster.
 Reached from any library pill in the top strip. A poster grid, four-way navigable, with:
 
 - **Sort** and **Filter** pills above the grid (left), each reading its current choice;
-- an **A–Z rail** down the right edge, which jumps the grid to a letter;
+- an **A–Z rail** down the right edge, which jumps the grid to a letter, or under a value or
+  date sort to that sort's band (rating, duration, plays, months, years, decades);
 - watched check marks on the cards.
 
 **CH ▲ / CH ▼ page the grid**, which is the fast way through a large library.
 
-**BACK here is ONE step to the head of the library, and a second leaves for Home.** From a shelf, a
-grid row, the Sort/Filter row or the A–Z rail, BACK returns to the top of the page — a deep shelf is
-as far from the head as a deep grid row is — and only from the head does it hand the screen back.
+**BACK here walks up to the head of the library, and from the head leaves for Home.** From a grid
+row below the first, BACK first glides to the first grid row in the same column, as UP does. From a
+shelf, the first grid row, the Sort/Filter row or the A–Z rail, it returns to the top of the page,
+and only from the head does it hand the screen back.
 (This said "two steps: to the tab row, then Home" until 2026-09-05. The Library is one continuous
 scroll now, with no fixed toolbar to walk up from and a tab track that never hides, so UP is the
 one-press route to the strip and BACK is about the DOCUMENT.)
@@ -544,10 +547,10 @@ distinction §6.1 draws.
 | **Rewind / Fast-forward** | the same as LEFT / RIGHT (§1.2) |
 | **UP / DOWN** | move between the HUD's three bands; a press on a hidden HUD is spent raising it |
 | **Stop** | leave the player |
-| **BACK** | leave the player |
+| **BACK** | dismiss the visible transport, or leave the player when it is hidden |
 | **EXIT** | terminate the app (§2.3) |
 
-**Stop and BACK do the same thing here**: both run one teardown ritual — cancel any play still being
+**Stop, and BACK once the transport is hidden, leave the same way**: one teardown ritual — cancel any play still being
 resolved, close every panel, stop the buffer feed — and return to **the page playback started
 from**. For an episode that is the **show page, scrolled to the episode that played**, not the
 generic show root. The final position is reported to the server on the way out, so the item resumes

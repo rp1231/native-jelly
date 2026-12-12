@@ -252,5 +252,6 @@
   "widgets.failure.play_auto": "Переключить на «Авто» и играть",
   "widgets.failure.change_quality": "Изменить качество",
   "widgets.player.live": "ЭФИР",
+  "widgets.player.remaining_and_finish": "{remaining} · Закончится в {time}",
   "widgets.player.live_tv": "Телевидение"
 }

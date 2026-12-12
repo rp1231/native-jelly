@@ -128,7 +128,7 @@ before `SDL_Init` (§5).
 
 | Code | Field | `Key` | What it does |
 | --- | --- | --- | --- |
-| `484` (`0x1e4`) | `wcode` | `PointerHidden` | the Magic Remote reporting its pointer auto-hid. The ladder's arm has an empty body — the press is consumed there rather than reaching the arms below. evdev 614, an LG-private code and not a key. |
+| `484` (`0x1e4`) | `wcode` | `PointerHidden` | the Magic Remote reporting its pointer auto-hid. The event stops pointer edge scrolling and leaves HUD and focus state alone. evdev 614, an LG-private code and not a key. |
 
 ### Reachable but deliberately unbound
 
@@ -339,6 +339,18 @@ Four things one run should settle: **HOME** (does 269 arrive, §5), **LIVE** (wh
 whether **461** and **412 / 417 / 413 / 415 / 402** ever fire (§2, §4.2), and the whole of #26.
 
 ---
+
+### Back and the pointer during playback
+
+Back dismisses the visible transport and hides the cursor. A subsequent Back exits playback.
+Pointer motion wakes the transport after four logical pixels of movement from the position at
+dismissal. If no pointer position is known, the first motion establishes that position. Stop
+still exits in one press.
+
+The pointer is hidden through LG's `SDL_webOSCursorVisibility`, and webOS brings it back on
+motion. Upstream also carries a transparent-cursor fallback, with its click-as-OK translation, for
+webOS 3.x SDL builds that lack that call; Native Jelly starts on webOS 4.0, where every release in
+`tools/fwcompat.py`'s inventory exports it, so it has neither.
 
 ## 8. BACK on the entry page — issues #16-#18 implemented 2026-09-03, all four roots covered 2026-09-07
 

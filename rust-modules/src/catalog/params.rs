@@ -281,6 +281,42 @@ pub struct SectionQuery<'a> {
     pub include_meta: bool,
 }
 
+/// The value that can describe a contiguous run in the ordered Library grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RailSort {
+    Title,
+    Rating,
+    CriticRating,
+    Duration,
+    Unplayed,
+    Plays,
+    DateAdded,
+    DatePlayed,
+    ReleaseDate,
+    ReleaseYear,
+}
+
+impl RailSort {
+    /// The title order's sort key: the one order whose rail is letters rather than bands.
+    pub(crate) const TITLE_KEY: &'static str = "titleSort";
+
+    pub(crate) fn of(key: &str, descending: bool) -> Option<Self> {
+        Some(match key {
+            Self::TITLE_KEY if !descending => Self::Title,
+            "audienceRating" => Self::Rating,
+            "rating" => Self::CriticRating,
+            "duration" => Self::Duration,
+            "unplayed" => Self::Unplayed,
+            "viewCount" => Self::Plays,
+            "addedAt" => Self::DateAdded,
+            "lastViewedAt" => Self::DatePlayed,
+            "originallyAvailableAt" => Self::ReleaseDate,
+            "year" => Self::ReleaseYear,
+            _ => return None,
+        })
+    }
+}
+
 /// Server-side stream selection for a part (`PUT /library/parts/{id}`) — the transcoder
 /// encodes the part's SELECTED audio and burns its SELECTED subtitle; only a PUT changes
 /// them (query params on the stream URL do not).

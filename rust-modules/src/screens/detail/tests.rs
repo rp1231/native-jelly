@@ -357,6 +357,30 @@ fn refresh_obligation_is_logical_state_without_a_restore_intent() {
 }
 
 #[test]
+fn failed_detail_replaces_play_with_a_retry_for_the_same_item() {
+    let guard = nj_base::testlock::serial();
+    let sid = ServerId::UNSET;
+    test_store().run(MetadataCmd::Clear);
+    let mut screen = bare(&guard, sid, "show");
+    let generation = crate::metadata::begin_detail_for_test(test_store().adapter_ref(), sid, "show");
+    let (state, adapter) = test_store().split_for_test();
+    crate::metadata::land_detail_for_test(state, adapter, sid, "show", generation, None);
+
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let play = FocusKey { entry: EntryId(7), elem: hero::ELEM_PLAY };
+    let context = cx(&measure, Some(play.elem));
+    let retry = screen.reconcile(play, &context);
+    assert_ne!(retry, play, "the failed item cannot play");
+    assert!(screen.place(&play.elem, &context, At::Drawn).is_none());
+    assert!(screen.place(&retry.elem, &context, At::Drawn).is_some());
+
+    let (_, pressed) = step(&mut screen, &ScreenEvent::Activate(retry.elem), Some(retry.elem));
+    apply_metadata_effects(&pressed);
+    assert_eq!(crate::metadata::detail_generation_for_test(test_store().adapter_ref()), generation + 1);
+    test_store().run(MetadataCmd::Clear);
+}
+
+#[test]
 fn detail_enter_preserves_the_refresh_truth_table_without_focus_restoration() {
     let guard = nj_base::testlock::serial();
     let sid = ServerId::UNSET;
@@ -3850,4 +3874,52 @@ fn the_sideways_glide_moves_the_related_shelf_and_the_episode_strip() {
     for i in 61..=200 { step(&mut screen, &ScreenEvent::Tick(Tick { ms: i * 16, dt_us: 16_667 }), Some(ep)); }
     assert!(screen.episode_scroll.pos < 1.0, "a key's move brings the strip back to its focus: {}", screen.episode_scroll.pos);
     clear();
+}
+
+/// **The identity row names the dynamic range THIS set will present, beside the resolution**
+/// (Plyn #1348). A Dolby Vision file whose route plays only its HDR base layer — no confirmed
+/// Dolby Vision support on the set, so no declaration — reads "HDR"; the same file on a set that
+/// will be told it is Dolby Vision reads "Dolby Vision". Either way the chip stands right after
+/// the resolution badge, before the accessibility chips.
+#[test]
+fn the_identity_row_names_the_dynamic_range_the_route_will_present() {
+    use nj_platform::devcaps::dv::DvCapability;
+    let guard = nj_base::testlock::serial();
+    let screen = bare(&guard, ServerId::UNSET, "dv-film");
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let d = Detail {
+        rk: "dv-film".into(),
+        kind: "movie".into(),
+        title: "A Dolby Vision film".into(),
+        part: "/library/parts/1/file.mkv".into(),
+        vcodec: "hevc".into(),
+        video_resolution: "4k".into(),
+        width: 3840,
+        height: 2160,
+        hdr: true,
+        dovi: crate::metadata::Dovi { present: true, profile: 8, bl_compat: 1, ..Default::default() },
+        subs: vec![crate::metadata::Stream { codec: "srt".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let row = |capability| {
+        let dv = crate::route::detail_presents_dolby_vision_with_capability_for_test(&d, capability);
+        crate::ui::draw_census::capture_runs(|| {
+            screen.draw_identity_line(crate::ui::Painter::recording(), &d, 0.0, dv, &measure)
+        })
+    };
+    let x = |runs: &[crate::ui::draw_census::TextRun], label: &str| {
+        runs.iter().find(|r| r.text == label).map(|r| r.at.x)
+    };
+    let cc = nj_platform::i18n::msg::widgets_badge_cc();
+
+    let base_layer_only = row(DvCapability::Unsupported);
+    assert!(x(&base_layer_only, "Dolby Vision").is_none(), "an undeclared Dolby Vision file is not presented as one");
+    let hdr = x(&base_layer_only, "HDR").expect("the HDR base layer is named");
+    let (res, cc_x) = (x(&base_layer_only, "4K").expect("the resolution badge"), x(&base_layer_only, cc).expect("the CC chip"));
+    assert!(res < hdr && hdr < cc_x, "HDR sits between the resolution and the accessibility chips");
+
+    let declared = row(DvCapability::Supported);
+    assert!(x(&declared, "HDR").is_none(), "a declared Dolby Vision stream does not also read HDR");
+    let dv = x(&declared, "Dolby Vision").expect("a declared stream reads Dolby Vision");
+    assert!(x(&declared, "4K").unwrap() < dv && dv < x(&declared, cc).unwrap(), "beside the resolution");
 }

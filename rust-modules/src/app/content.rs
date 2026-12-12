@@ -506,6 +506,7 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
         matches!(app.rec, super::recorder::Recplay::Replaying(_)), app.bridge.is_controlled_replay()) {
         app.rec.refuse("replay cannot authorize sandbox repair");
     }
+    let exiting_player = player_reqs.contains(&crate::screens::registry::PlayerReq::Exit);
     if !player_reqs.is_empty() {
         super::playback::player_requests(&mut app.player.repair, &mut app.player.session,
             &mut app.adapters.player,
@@ -519,6 +520,17 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
             &mut app.repause_at,
         );
     }
+    // Mirror the transport after the entire input batch. Back followed by deliberate motion
+    // leaves the gate open, and a request to exit releases it even before the page fades out.
+    let back_cursor = match bridge::player(&app.pages) {
+        Some(player) if !exiting_player && !app.pages.surface_up() => if player.back_cursor_hidden() {
+            super::input::BackCursor::Held
+        } else {
+            super::input::BackCursor::Woken
+        },
+        _ => super::input::BackCursor::Released,
+    };
+    app.ptr.sync_back_cursor(back_cursor);
     // …and the item context menu's committed row, for the same reason and at the same moment: it
     // is a surface on the shared stack, so what it decides reaches the loop as a request. The
     // dispatch asks the container for a navigation and takes the playback session's `&mut`,

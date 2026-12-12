@@ -829,7 +829,8 @@ impl FailureKind {
 pub(crate) enum FailureAction {
     /// Set the Direct Play preference back to Auto (the value Settings writes, persisted) and
     /// resolve the same item again at the same position. The fix for every failure under Force
-    /// Direct Play: Force is what switched the automatic fallback off.
+    /// Direct Play (Force is what switched the automatic fallback off) and for a refusal under
+    /// Disabled (which asks the server to convert, and is what the server just refused).
     PlayAutomatically,
     /// Resolve the same item again, unchanged — worth offering only where the failure can be
     /// transient (the stream stopped, the pipeline never answered, no cause was reported).
@@ -850,6 +851,12 @@ pub(crate) struct FailureContext {
     /// Force Direct Play was in effect for the failed attempt. It overrides every quality rung
     /// (Force always requests the original), so no rung can change the outcome.
     pub forced: bool,
+    /// Direct Play was set to **Disabled** for the failed attempt: every rung asks the server to
+    /// convert, so a refusal of that conversion is answered by the one change that lifts the
+    /// setting, [`PlayAutomatically`](FailureAction::PlayAutomatically). Never together with
+    /// [`forced`](Self::forced) (the session holds one mode; the diagnostic override only adds
+    /// `forced`, which the table reads first).
+    pub direct_play_disabled: bool,
     /// The failed attempt has a Plex request that can be resolved again. A URL/dev-trigger
     /// playback has none, so nothing that retries can do anything.
     pub can_retry: bool,
@@ -868,6 +875,14 @@ pub(crate) struct FailureContext {
 ///   is picked — so [`ChangeQuality`](FailureAction::ChangeQuality) is never offered there, and
 ///   [`PlayAutomatically`](FailureAction::PlayAutomatically) is, because it is the one change that
 ///   re-enables the fallback.
+/// * Under Direct Play **Disabled** every rung asks the server to convert, so a REFUSAL (a
+///   non-transient kind: the server's decision, the pipeline, no transcode target) is answered by
+///   the one change that sets the preference back to Auto and resolves the item again:
+///   [`PlayAutomatically`](FailureAction::PlayAutomatically) is offered there too, and leads the
+///   row as it does under Force. A TRANSIENT failure (a stall, a timeout) keeps
+///   [`TryAgain`](FailureAction::TryAgain) and the ladder: the action persists the viewer's saved
+///   setting and focus seats on the first control, so a network blip must not put it under a
+///   reflexive OK.
 /// * A deterministic refusal (the server's `/decision`, the TV refusing the Load declaration) gets
 ///   no [`TryAgain`](FailureAction::TryAgain): the same request gets the same answer. A different
 ///   rung is a different request, so the ladder stays where a transcode or a direct play could
@@ -901,6 +916,12 @@ pub(crate) fn failure_actions(kind: FailureKind, cx: FailureContext) -> Vec<Fail
         K::PlaybackPolicy => {}
         _ => {
             if cx.can_retry {
+                // Disabled is a setting the viewer can lift: the one change that re-enables the
+                // direct path. Offered for a refusal only: it persists Auto, which a transient
+                // stall gives no reason for.
+                if cx.direct_play_disabled && !transient {
+                    v.push(A::PlayAutomatically);
+                }
                 if transient {
                     v.push(A::TryAgain);
                 }
@@ -916,6 +937,7 @@ pub(crate) fn failure_actions(kind: FailureKind, cx: FailureContext) -> Vec<Fail
 pub(crate) fn failure_context(ps: &crate::route::PlaybackSession) -> FailureContext {
     FailureContext {
         forced: crate::route::forced_direct_play(ps) || failtest_forced(),
+        direct_play_disabled: crate::route::direct_play_disabled(ps),
         can_retry: crate::route::can_retry_current_play(ps),
         repair_idle: ps.repair_status == nj_platform::tv::sandbox::State::Idle,
     }
@@ -2472,10 +2494,11 @@ pub(crate) fn every_failure_row() -> Vec<(FailureKind, FailureContext, Vec<Failu
         K::JailMissingRtkmem, K::Unspecified];
     let mut out = Vec::new();
     for kind in kinds {
-        for forced in [false, true] {
+        // The session holds one Direct Play mode: Auto, Forced or Disabled.
+        for (forced, direct_play_disabled) in [(false, false), (true, false), (false, true)] {
             for can_retry in [false, true] {
                 for repair_idle in [false, true] {
-                    let cx = FailureContext { forced, can_retry, repair_idle };
+                    let cx = FailureContext { forced, direct_play_disabled, can_retry, repair_idle };
                     out.push((kind, cx, failure_actions(kind, cx)));
                 }
             }
@@ -2565,7 +2588,7 @@ mod tests {
     /// every rung Force overrides. The fix is the one change that re-enables the fallback.
     #[test]
     fn forced_direct_play_offers_the_fix_and_never_the_quality_ladder() {
-        let cx = FailureContext { forced: true, can_retry: true, repair_idle: true };
+        let cx = FailureContext { forced: true, direct_play_disabled: false, can_retry: true, repair_idle: true };
         let row = failure_actions(FailureKind::PlaybackPolicy, cx);
         assert_eq!(row.first(), Some(&FailureAction::PlayAutomatically));
         assert!(!row.contains(&FailureAction::ChangeQuality), "{row:?}");
@@ -2588,10 +2611,16 @@ mod tests {
             let at = format!("{kind:?} {cx:?}: {row:?}");
             assert_eq!(row.last(), Some(&A::Back), "{at}");
             assert_eq!(row.iter().filter(|a| **a == A::Back).count(), 1, "{at}");
+            if row.contains(&A::PlayAutomatically) {
+                assert_eq!(row.first(), Some(&A::PlayAutomatically), "the fix leads, where focus seats — {at}");
+            }
             if cx.forced {
                 assert!(!row.contains(&A::ChangeQuality), "Force overrides every rung — {at}");
-            } else {
+            } else if !cx.direct_play_disabled {
                 assert!(!row.contains(&A::PlayAutomatically), "nothing to switch off — {at}");
+            } else if matches!(kind, K::PlaybackInterrupted | K::LoadTimeout | K::ReleaseTimeout
+                | K::MediaSource | K::Unspecified) {
+                assert!(!row.contains(&A::PlayAutomatically), "a stall must not offer the saved setting — {at}");
             }
             if !cx.can_retry {
                 for a in [A::TryAgain, A::ChangeQuality, A::PlayAutomatically] {
@@ -2607,9 +2636,61 @@ mod tests {
             assert_eq!(row.contains(&A::Repair), kind == K::JailMissingRtkmem && cx.repair_idle, "{at}");
         }
         // and a transient failure without Force keeps both of its recoveries
-        let cx = FailureContext { forced: false, can_retry: true, repair_idle: true };
+        let cx = FailureContext { forced: false, direct_play_disabled: false, can_retry: true, repair_idle: true };
         let row = failure_actions(K::PlaybackInterrupted, cx);
         assert_eq!(&row[..2], &[A::TryAgain, A::ChangeQuality]);
+    }
+
+    /// **Direct Play "Disabled" has a way out too.** Under Disabled the server is asked to convert,
+    /// and a refusal of that left the read-out with *Change quality* — every rung of which asks
+    /// the server to convert again. The change that can alter the outcome is the one Force already
+    /// gets, *Play automatically*, which sets the preference back to Auto and resolves the same
+    /// item again. A transient failure (a stall) keeps its row: the fix persists the viewer's saved
+    /// setting, and focus seats on the first control, so a network blip must not put it under a
+    /// reflexive OK. The fact is captured from the session (`failure_context`); the table stays pure.
+    #[test]
+    fn direct_play_disabled_offers_play_automatically_on_a_refusal() {
+        use crate::catalog::session::DirectPlayMode;
+        use FailureAction as A;
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        let retryable = |ps: &crate::route::PlaybackSession| FailureContext { can_retry: true, ..failure_context(ps) };
+
+        crate::route::set_direct_play_mode_for_test(&mut ps, DirectPlayMode::Disabled);
+        let cx = retryable(&ps);
+        assert!(cx.direct_play_disabled && !cx.forced, "{cx:?}");
+        assert_eq!(failure_actions(FailureKind::DecisionRefused, cx), [A::PlayAutomatically, A::ChangeQuality, A::Back],
+            "Disabled refused it; Auto is the way out, and it leads");
+        assert_eq!(failure_actions(FailureKind::NoVideoTranscodeTarget, cx).first(), Some(&A::PlayAutomatically));
+        // Nothing to retry (a URL play), or a failure Auto cannot touch: no switch offered.
+        assert_eq!(failure_actions(FailureKind::DecisionRefused, FailureContext { can_retry: false, ..cx }), [A::Back]);
+        assert_eq!(failure_actions(FailureKind::NoVideoTrack, cx), [A::Back]);
+        // A transient failure under Disabled is a stall, not a refusal: the row is what it was.
+        for kind in [FailureKind::PlaybackInterrupted, FailureKind::LoadTimeout, FailureKind::ReleaseTimeout,
+            FailureKind::MediaSource, FailureKind::Unspecified] {
+            assert_eq!(failure_actions(kind, cx), [A::TryAgain, A::ChangeQuality, A::Back], "{kind:?}");
+        }
+
+        // Under Auto there is nothing to switch off.
+        crate::route::set_direct_play_mode_for_test(&mut ps, DirectPlayMode::Auto);
+        assert!(!failure_actions(FailureKind::DecisionRefused, retryable(&ps)).contains(&A::PlayAutomatically));
+    }
+
+    /// **Live TV gets the same way forward** (Plyn #1556). A channel resolves through the same
+    /// `build_stream` as a film, so a Disabled-mode refusal of its conversion freezes Disabled on the
+    /// session, and the channel's request is what *Switch to Auto and play* resolves again. Read
+    /// from the live session itself, with no `can_retry` supplied by the test.
+    #[test]
+    fn a_live_tv_refusal_under_disabled_offers_play_automatically() {
+        use crate::catalog::session::DirectPlayMode;
+        use FailureAction as A;
+        let mut ps = crate::route::live_session_for_test(&[("ch1", "1"), ("ch2", "2")], "ch1");
+        assert!(crate::route::is_live(&ps), "the fixture is a Live TV play");
+        crate::route::set_direct_play_mode_for_test(&mut ps, DirectPlayMode::Disabled);
+        let cx = failure_context(&ps);
+        assert!(cx.can_retry && cx.direct_play_disabled && !cx.forced, "{cx:?}");
+        assert_eq!(failure_actions(FailureKind::DecisionRefused, cx), [A::PlayAutomatically, A::ChangeQuality, A::Back]);
+        assert_eq!(failure_actions(FailureKind::PlaybackInterrupted, cx), [A::TryAgain, A::ChangeQuality, A::Back],
+            "a dropped channel is a stall, not a refusal");
     }
 
     #[test]

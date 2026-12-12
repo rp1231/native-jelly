@@ -312,7 +312,7 @@ pub(crate) fn row_mut_in(sections: &mut [Section], gi: usize) -> Option<&mut Row
 /// A [`Row::separator`]'s row height. The hairline sits on its centre line, so this IS the gap
 /// between the two groups it divides — a gap between stacked blocks comes from a `space` rung, so
 /// it is the rung, not a hand-tuned number.
-const SEP_H: f32 = theme::space::MD;
+const SEP_H: f32 = theme::space::SM;
 /// The list's own vertical padding — air above the first row, air below the last.
 /// [`TableView::update`] subtracts it from the frame height it is given, so a caller never derives
 /// this number itself. It USED to be something every popover screen subtracted by hand
@@ -360,14 +360,20 @@ const GROUP_DIM_A: f32 = 0.52;
 const NOTE_LEADING: f32 = 32.0;
 const NOTE_PAD: f32 = 14.0;
 const DIV_H: f32 = 24.0; // gap + hairline between sections
-/// Extra air between a page title band and the hairline under it (owner, 2026-10-01: "a bigger gap
-/// under the title"): the title sits on its own, then the divider, then the rows.
-const TITLE_GAP: f32 = 12.0;
+/// Extra air between a page title band and the hairline under it. Once 12 px (owner, 2026-10-01: "a
+/// bigger gap under the title"); none since the even row padding (Plyn #1710), which put the list's
+/// own air at 9 px and left the band's own height to separate the title from its hairline.
+const TITLE_GAP: f32 = 0.0;
 /// The list's own air above its first row. `pub` because a panel that stacks something ABOVE the
 /// list (the Sources panel's level band) has to subtract it to put the SEAM on the space scale —
 /// otherwise the two paddings add and the gap lands between rungs.
-pub const TOP_PAD: f32 = 20.0;
-pub const BOT_PAD: f32 = 20.0;
+///
+/// 9 px, and derived rather than tuned: the even row padding (Plyn #1710) is the focused pill
+/// standing [`SIDE`] from the panel's top and bottom edges as it does from its sides, and the pill
+/// already sits [`PILL_INSET`] inside its row.
+pub const TOP_PAD: f32 = SIDE - PILL_INSET;
+/// The air below the last row: the same as above it ([`TOP_PAD`]).
+pub const BOT_PAD: f32 = TOP_PAD;
 /// Distance from a table frame's top edge to the cap-top of its first section label.
 ///
 /// Route screens use this to align that label with the narrative title in the neighbouring
@@ -2251,6 +2257,22 @@ mod tests {
         assert!(HDR_INK_PAD >= PILL_INSET * 2.0, "the focused pill of the first row must clear the caps");
     }
 
+    /// **Even row padding** (Plyn #1710): the list's own air above its first row and below its
+    /// last is 9 px each, a separator between two groups is the `SM` rung, and a title band sits
+    /// directly on its hairline.
+    #[test]
+    fn rows_sit_in_even_air_and_a_separator_is_the_small_rung() {
+        let mut t = TableView::new();
+        t.set_sections(vec![Section::new("").row(Row::new("a"))], 0, false);
+        let one = t.measured_height();
+        t.set_sections(vec![Section::new("").row(Row::new("a")).row(Row::separator()).row(Row::new("b"))], 0, false);
+        let two = t.measured_height();
+        assert_eq!(one, ROW_H + 9.0 + 9.0, "9 px of air above the first row and below the last");
+        assert_eq!(two - one, theme::space::SM + ROW_H, "a separator is the SM rung");
+        t.set_title(Some("Style".into()));
+        assert_eq!(t.measured_height(), two + HDR_H + DIV_H, "no extra gap between the title and its hairline");
+    }
+
     /// **A title band adds the header band plus a section-boundary gap** to the content, and is
     /// part of neither the rows nor the selection.
     #[test]
@@ -2318,8 +2340,8 @@ mod tests {
         t.set_title(Some("Style".into()));
         let r = t.title_rect(frame).expect("band");
         assert_eq!((r.x, r.y, r.h), (frame.x + SIDE, frame.y + TOP_PAD, HDR_H));
-        t.scroll.jump(10.0);
-        assert_eq!(t.title_rect(frame).map(|r| r.y), Some(frame.y + TOP_PAD - 10.0));
+        t.scroll.jump(4.0);
+        assert_eq!(t.title_rect(frame).map(|r| r.y), Some(frame.y + TOP_PAD - 4.0));
         t.scroll.jump(HDR_H + 50.0);
         assert_eq!(t.title_rect(frame), None, "scrolled out of the viewport");
         // the dim is the section's alone: title and its hairline keep the page's painter

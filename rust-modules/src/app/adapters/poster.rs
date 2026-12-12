@@ -38,10 +38,8 @@
 //! `plex::client()`; a caller that genuinely means "the server I am browsing" says so by passing
 //! `plex::current_server()`, at the call site, where it is visible.
 //!
-//! The server is a FIELD on the slot, not a prefix on the key, deliberately: keys already run
-//! ~140 bytes (an ordinary relative thumb) to ~177 (an absolute headshot — see [`built_key`])
-//! into a fixed [`PT_KEYLEN`]-byte array (see [`Pslot::key`]), and a `u16` compare is also the
-//! cheaper half of the per-frame identity scan, so it goes first.
+//! Slot identity includes the server and the full artwork request path. The server ID is
+//! compared first, so the hot path can skip the path comparison for other servers.
 mod fan;
 mod refresh;
 mod trace;
@@ -53,7 +51,7 @@ mod priority_regression_tests {
 
     #[test]
     fn a_newer_visible_request_is_served_before_one_that_scrolled_away() {
-        let mut slots = [Pslot::ZERO; PT_CAP];
+        let mut slots = [const { Pslot::ZERO }; PT_CAP];
         slots[0] = Pslot { state: P_WANT, visible: true, frame: 1, use_: 1, ..Pslot::ZERO };
         slots[1] = Pslot { state: P_WANT, visible: true, frame: 5, use_: 2, ..Pslot::ZERO };
         assert_eq!(next_wanted(&slots), Some(1));
@@ -61,7 +59,7 @@ mod priority_regression_tests {
 
     #[test]
     fn stale_unstarted_requests_cannot_fill_the_store_forever() {
-        let mut slots = [Pslot::ZERO; PT_CAP];
+        let mut slots = [const { Pslot::ZERO }; PT_CAP];
         for (i, slot) in slots.iter_mut().enumerate() {
             *slot = Pslot { state: P_WANT, visible: true, frame: 1, use_: i as u32 + 1, ..Pslot::ZERO };
         }
@@ -117,32 +115,9 @@ fn note_backlog(slots: &[Pslot; PT_CAP]) -> usize {
     bytes
 }
 
-/// Bytes a slot's key array holds, NUL included — see [`Pslot::key`] for the cliff at the end of
-/// it, and [`KEY_MAX`] for the gate that keeps requests off it.
-const PT_KEYLEN: usize = 256;
-/// The longest built path that survives the round trip into a slot intact. Derived from
-/// [`PT_KEYLEN`] rather than written as a literal, so the gate cannot drift from the array it
-/// gates.
-const KEY_MAX: usize = PT_KEYLEN - 1;
-
-/// Can this key ever resolve to a picture? The store's ONE precondition, and it lives here for the
-/// same reason [`victim`] and [`idle_of`] were split out: it was duplicated across the entry
-/// points, none of those copies could be tested (reaching them drags in `gfx::delete_tex`, which
-/// no host test binary links), and the array it protects belongs to [`lookup`], not to whoever
-/// built the string.
-///
-/// **Empty** means no request could be built — an unknown server, or an item the server gave no
-/// art for (see [`poster_key`]).
-///
-/// **Longer than [`KEY_MAX`]** means [`set_key`] would TRUNCATE it, after which the stored key can
-/// never equal the probe that built it: every frame misses, claims a fresh slot and evicts a real
-/// poster — the whole store thrashing over one tile. `poster_key` refuses to hand such a path out,
-/// but it is not the only thing that can reach `lookup` (the three entry points take a raw
-/// `*const c_char`), so the check that matters is the one at the array.
-///
-/// Either way the answer is the same: no slot is claimed, and the tile draws its skeleton.
+/// An empty key represents an item with no artwork request.
 fn is_fetchable(key: &str) -> bool {
-    !key.is_empty() && key.len() <= KEY_MAX
+    !key.is_empty()
 }
 const P_EMPTY: c_int = 0;
 const P_WANT: c_int = 1;
@@ -184,16 +159,10 @@ enum Touch {
 // `Warm` — what a prefetch did — is the library's `ui::tex::Warm` now (re-exported through
 // the `use` above): the prefetch loops in `ui/` read it without naming this module.
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Pslot {
-    // Full /photo/:/transcode request path = store key. NB set_key TRUNCATES to KEY_MAX bytes +
-    // NUL: a key at/over PT_KEYLEN would never match its probe again (the text.rs glyph cache had
-    // this exact bug at 96 — fixed with klen there), so every frame would miss, claim a fresh slot
-    // and evict a real poster — the whole store thrashing over one tile. `poster_key` now REFUSES
-    // to hand out a path this cannot hold (see [`KEY_MAX`]), which turns that into one skeleton
-    // tile; if the shape ever routinely needs more room, key this the klen way instead of raising
-    // the number.
-    key: [u8; PT_KEYLEN],
+    /// Full request path or synthetic artwork key. Keep it intact so every draw can find its slot.
+    key: String,
     /// Which server this art was asked of — the OTHER half of the slot's identity, and what the
     /// worker dials. Two servers can hand out the same `/photo/:/transcode?url=/library/metadata/
     /// 42/thumb/…` path (their rating keys are both server-local integers from 1), so a key alone
@@ -252,7 +221,7 @@ struct Pslot {
 }
 impl Pslot {
     const ZERO: Pslot = Pslot {
-        key: [0; PT_KEYLEN],
+        key: String::new(),
         srv: ServerId::UNSET,
         pw: 0,
         ph: 0,
@@ -468,7 +437,7 @@ struct Store {
 impl Store {
     const fn new() -> Store {
         Store {
-            slots: [Pslot::ZERO; PT_CAP],
+            slots: [const { Pslot::ZERO }; PT_CAP],
             clock: 0,
             frame: 0,
             quit: false,
@@ -485,10 +454,11 @@ fn store() -> MutexGuard<'static, Store> {
 }
 
 fn key_bytes(s: &Pslot) -> &[u8] {
-    nj_base::cbuf::as_bytes(&s.key)
+    s.key.as_bytes()
 }
 fn set_key(s: &mut Pslot, key: &str) {
-    nj_base::cbuf::set_bytes(&mut s.key, key);
+    s.key.clear();
+    s.key.push_str(key);
 }
 
 // (server, path, w, h, png) → built transcode path, memoised. resolve_tex_wh_on re-derives the key for
@@ -573,7 +543,7 @@ pub(crate) fn resident_art_survives_for_test(sid: ServerId, change: impl FnOnce(
     {
         let c = crate::catalog::client_for(sid).expect("a registered server");
         let mut g = store();
-        g.slots = [Pslot::ZERO; PT_CAP];
+        g.slots = [const { Pslot::ZERO }; PT_CAP];
         let slot = &mut g.slots[0];
         slot.srv = sid;
         slot.cache_gen = nj_platform::imgcache::generation();
@@ -586,20 +556,13 @@ pub(crate) fn resident_art_survives_for_test(sid: ServerId, change: impl FnOnce(
     let hit = built_key(sid, SRC, 2, 2, false)
         .map(|k| k.to_owned())
         .is_some_and(|k| lookup(sid, &k, Touch::Draw).0 == Some(PosterKey(0)));
-    store().slots = [Pslot::ZERO; PT_CAP];
+    store().slots = [const { Pslot::ZERO }; PT_CAP];
     reset_key_memo();
     hit
 }
 
-/// The built request path for `(srv, path, w, h, png)` — the store key — memoised. `None` for an
-/// unknown server, an empty path, or a path the slot array cannot hold ([`KEY_MAX`]: a path that
-/// cannot survive the round trip is worse than no path, since the stored key would never equal
-/// the probe that built it and every frame would claim a fresh slot and evict a real poster).
-/// MAIN thread; borrows the memo, so the key is consumed before the next call.
-///
-/// Headroom today, worth stating so a future shape can be judged against it: a headshot key
-/// measures ~177 bytes of the 255 (54 fixed + 89 encoded URL + 34 of token), an ordinary relative
-/// thumb ~140.
+/// The memoized request path for this artwork and output size. No key exists for an
+/// unknown server or an empty path. On the main thread, consume the borrow before the next call.
 fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option<&'static str> {
     if path.is_empty() {
         return None;
@@ -621,10 +584,6 @@ fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option
         if crate::jf::trickplay::Request::parse(path).is_some() { return path.to_owned(); }
         transcode_request(c, path, w, h, png)
     });
-    if s.len() > KEY_MAX {
-        warn_key_refused(s.len());
-        return None;
-    }
     Some(s)
 }
 
@@ -635,22 +594,6 @@ fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option
 fn transcode_request(c: &crate::catalog::Client, path: &str, w: c_int, h: c_int, png: bool) -> String {
     let n = nj_base::surface::render_scale() as i64;
     c.image_transcode_path(path, w as i64 * n, h as i64 * n, png)
-}
-
-/// A refused key logs ONCE per process, with both ceilings and the length that missed them.
-///
-/// The latch is the whole design. This is a per-tile, per-frame path and the memo means a refusal
-/// REPEATS every frame, so an unlatched log would bury `/tmp/nativejelly-events.log` — but silence
-/// is the failure `paths.rs` was fixed for (a font fell through to DroidSans while `init_text`
-/// still logged `ok=1`), and a silent refusal here is a tile that is a skeleton forever with
-/// nothing in the one file an issue report is asked for. Once is enough to name the cause.
-fn warn_key_refused(len: usize) {
-    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !LOGGED.swap(true, Ordering::Relaxed) {
-        nj_base::eventlog::log(&format!(
-            "posters: REFUSED art key of {len} bytes (slot holds {KEY_MAX}) - tile stays a skeleton"
-        ));
-    }
 }
 
 /// Process-wide counts of the two halves of issue #107's fix: a `P_READY` slot the render cache
@@ -1005,9 +948,7 @@ type Hit = Option<PosterKey>;
 /// outside that scope remain eligible.
 /// A refusal claims no source slot; a follow-up present samples placement again.
 fn lookup(srv: ServerId, key_s: &str, touch: Touch) -> (Hit, Warm) {
-    // The array's own precondition, checked before a slot can be claimed for a key that could
-    // never match its probe again. `Warm::Known` (not `Full`) so a prefetch loop walks on to the
-    // next candidate instead of retiring this frame's one warm here.
+    // A missing key claims no slot and lets the prefetch loop try its next candidate.
     if !is_fetchable(key_s) {
         return (None, Warm::Known);
     }
@@ -2022,7 +1963,7 @@ pub(crate) fn init() {
     {
         let mut g = store();
         g.quit = false;
-        g.slots = [Pslot::ZERO; PT_CAP];
+        g.slots = [const { Pslot::ZERO }; PT_CAP];
         g.workers.clear();
     }
     // filter_map, not map: a refused worker is one fewer decoder, not a dead app. Artwork degrades
@@ -2081,14 +2022,14 @@ mod tests {
 
     #[test]
     fn demand_waits_for_decoded_bytes_in_both_queues_to_drain() {
-        let mut slots = [Pslot::ZERO; PT_CAP];
+        let mut slots = [const { Pslot::ZERO }; PT_CAP];
         assert!(decode_admitted(&slots, 0));
         slots[0].state = P_DECODED;
         slots[0].pw = 1024;
         slots[0].ph = 1024;
         assert!(decode_admitted(&slots, 0));
         assert!(!decode_admitted(&slots, 4 * 1024 * 1024));
-        slots[1] = slots[0];
+        slots[1] = slots[0].clone();
         assert!(!decode_admitted(&slots, 0));
         slots[0].state = P_READY;
         assert!(decode_admitted(&slots, 0));
@@ -2098,7 +2039,7 @@ mod tests {
     /// A synthetic headshot URL of the SHAPE the server really returns for a `/hubs/search`
     /// `actor` row: absolute, on Plex's metadata CDN, with a 32-hex digest. A made-up digest
     /// rather than a captured one, so nothing here is a record of who is in anyone's library —
-    /// the LENGTH is what the encoding and the [`KEY_MAX`] headroom are graded on, and it matches.
+    /// the shape of the URL is what the encoding test needs.
     const HEADSHOT: &str =
         "https://metadata-static.plex.tv/a/people/0123456789abcdef0123456789abcdef.jpg";
     /// The same, encoded — every `:` and `/` gone, which is the whole reason the PMS photo
@@ -2170,15 +2111,6 @@ mod tests {
         assert!(
             k.ends_with(&format!("&X-Plex-Token={tok}")),
             "the token belongs to the OUTER request: {k}"
-        );
-
-        // The headroom the doc quotes, pinned. A headshot key is the longest shape the store holds
-        // today; if a future one crosses KEY_MAX it is refused rather than truncated (below), so
-        // this failing means artwork silently became skeletons, not that anything corrupted.
-        assert!(
-            k.len() <= KEY_MAX,
-            "a headshot key must fit a slot: {} bytes",
-            k.len()
         );
     }
 
@@ -2320,74 +2252,29 @@ mod tests {
         assert!(!started.still_current(), "the grant moved under the bake");
     }
 
-    /// The cliff absolute URLs brought within sight, and the reason [`poster_key`] gates on
-    /// [`KEY_MAX`] instead of trusting the caller's 352-byte buffer.
-    ///
-    /// `set_key` truncates into [`PT_KEYLEN`]. A truncated key never equals the probe that built
-    /// it, so the slot can never be found again: every frame misses, claims a fresh slot and
-    /// evicts a real poster — the whole store thrashing over one tile, which is far worse than the
-    /// tile simply not loading. The sizes are DERIVED from a probe build rather than written down,
-    /// so this keeps grading the real boundary if the request shape ever changes.
     #[test]
-    fn a_path_too_long_for_a_slot_is_refused_rather_than_truncated() {
-        let (_g, sid, _) = one_server();
-        // Everything around the source, measured: build with a one-character source and subtract
-        // it. The filler is alphanumeric, so it passes through `enc` one byte per byte.
-        let overhead = key_for(sid, "x", 300, 300, 0).len() - 1;
+    fn a_long_art_path_claims_and_reuses_the_same_slot() {
+        let (_fresh, sid, _) = one_server();
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
+        let path = format!("https://images.example.test/resize?url={}", "a".repeat(600));
+        let key = key_for(sid, &path, 300, 300, 0);
+        assert!(key.len() > 600, "the request must retain the full URL");
 
-        let exact = key_for(sid, &"a".repeat(KEY_MAX - overhead), 300, 300, 0);
-        assert_eq!(
-            exact.len(),
-            KEY_MAX,
-            "the fixture must land exactly on the boundary"
-        );
-        let mut s = Pslot::ZERO;
-        set_key(&mut s, &exact);
-        assert_eq!(
-            key_bytes(&s),
-            exact.as_bytes(),
-            "a key the gate accepts must survive a slot intact"
-        );
-
-        let over = key_for(sid, &"a".repeat(KEY_MAX - overhead + 1), 300, 300, 0);
-        assert_eq!(
-            over, "",
-            "one byte past what a slot holds must be refused, not handed out"
-        );
-
-        // …because this is what handing it out would have meant. Not a claim about `set_key`, a
-        // claim about `lookup`: the probe it compares against is the FULL string.
-        let would_be = "b".repeat(KEY_MAX + 1);
-        set_key(&mut s, &would_be);
-        assert_ne!(
-            key_bytes(&s),
-            would_be.as_bytes(),
-            "a truncated slot can never match its own probe"
-        );
+        for _ in 0..2 {
+            lookup(sid, &key, Touch::Draw);
+            let g = store();
+            let mut claimed = g.slots.iter().filter(|slot| slot.state != P_EMPTY);
+            let slot = claimed.next().expect("a long request claims a slot");
+            assert_eq!(key_bytes(slot), key.as_bytes());
+            assert!(claimed.next().is_none(), "the next draw reuses the slot");
+        }
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
-    /// The store's precondition, asserted where it actually lives.
-    ///
-    /// `poster_key` refusing is only half the guarantee: [`lookup`] takes a `&str` from three
-    /// `pub(crate)` entry points that each accept a raw `*const c_char`, so a key built by any
-    /// other route reaches the 256-byte array without passing the producer's gate. Testing
-    /// [`is_fetchable`] directly is the whole reason it was split out — `lookup` itself cannot be
-    /// called from a host test binary (it reaches `gfx::delete_tex`, and nothing here links GL).
     #[test]
-    fn only_a_key_that_survives_a_slot_is_fetchable() {
-        assert!(!is_fetchable(""), "an empty key names no request");
-        assert!(
-            is_fetchable("/photo/:/transcode?url=x"),
-            "an ordinary key is fetchable"
-        );
-        assert!(
-            is_fetchable(&"a".repeat(KEY_MAX)),
-            "exactly what a slot holds is still fetchable"
-        );
-        assert!(
-            !is_fetchable(&"a".repeat(KEY_MAX + 1)),
-            "one byte past the array must never claim a slot"
-        );
+    fn an_empty_key_is_unfetchable() {
+        assert!(!is_fetchable(""));
+        assert!(is_fetchable("/photo/:/transcode?url=x"));
     }
 
     /// A settled, drawable slot: READY, last touched on frame `frame` with LRU age `use_`.
@@ -2413,7 +2300,7 @@ mod tests {
         let old_generation = crate::catalog::client_for(sid).unwrap().token_gen();
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             g.frame = 1;
             let slot = &mut g.slots[0];
             slot.srv = sid;
@@ -2429,7 +2316,7 @@ mod tests {
         assert_eq!(lookup(sid, &path, Touch::Draw).1, Warm::Claimed);
         assert!(store().slots.iter().any(|s| s.state == P_WANT
             && s.srv == sid && s.token_gen == current_generation));
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// **Blink A** (owner trace, 2026-09-30: every on-screen poster `HIDDEN … cause=key_changed`
@@ -2465,7 +2352,7 @@ mod tests {
         {
             let c = crate::catalog::client_for(sid).unwrap();
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -2489,7 +2376,7 @@ mod tests {
             assert_eq!(s.attempts, 0, "the old grant's failures are not the new one's");
             assert_eq!(key_bytes(s), fresh.as_bytes());
         }
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// The line [`discovery_retokening_the_stored_server_keeps_its_resident_art`] must not blur:
@@ -2517,7 +2404,7 @@ mod tests {
         let path = key_for(sid, "/library/metadata/42/thumb", 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -2571,7 +2458,7 @@ mod tests {
         let path = key_for(srv, SRC, 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             g.quit = false;
             let slot = &mut g.slots[0];
             slot.state = P_READY;
@@ -2674,7 +2561,7 @@ mod tests {
         );
 
         tex::shutdown(&mut uploader);
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// The product path for a REFUSED arrival (as opposed to a genuine pressure release, which
@@ -2713,7 +2600,7 @@ mod tests {
         let path1 = key_for(srv, SRC1, 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             g.quit = false;
             let gen = crate::catalog::client_for(srv).unwrap().token_gen();
             let epoch = crate::catalog::client_for(srv).unwrap().grant_epoch();
@@ -2782,7 +2669,7 @@ mod tests {
         assert_eq!(store().slots[1].state, P_WANT, "the refusal is fully recoverable");
 
         tex::shutdown(&mut uploader);
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// Under `nativejelly-cardspeed` (the guard), a DRAW in a fast-moving card scope claims no slot
@@ -2792,7 +2679,7 @@ mod tests {
     fn a_fast_scroll_declines_a_visible_miss_and_a_settle_takes_it() {
         let (_fresh, sid, _) = one_server();
         let path = key_for(sid, "/library/metadata/4242/thumb", 2, 2, 0);
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
 
         let _enforce = crate::ui::card_motion::enforce_for_test();
         let motion = crate::ui::card_motion::Scope::moving_for_test();
@@ -2811,7 +2698,7 @@ mod tests {
         assert_eq!(store().slots[0].state, P_WANT, "and queues it for a worker");
         assert!(store().slots[0].visible, "as visible demand, not speculation");
 
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// Exercise the source-facing half of the product card primitive, not a
@@ -2834,7 +2721,7 @@ mod tests {
         let _enforce = if enforced { crate::ui::card_motion::enforce_for_test() } else { crate::ui::card_motion::default_for_test() };
         tex::install(&SOURCE);
         tex::reset_for_test(16 * 1024 * 1024);
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
         let rect = crate::ui::Rect::new(0.0, 0.0, 250.0, 375.0);
         let mut item = crate::catalog_fetch::PmsMovie::default();
         item.sid = sid;
@@ -2863,7 +2750,7 @@ mod tests {
             }
         }
         assert!(!crate::ui::card_motion::declines_request(), "hero work after a card is outside its scope");
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     #[test]
@@ -2872,7 +2759,7 @@ mod tests {
         let path = key_for(sid, "/library/metadata/4242/thumb", 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -2898,7 +2785,7 @@ mod tests {
             "settling must re-queue the existing retry rather than claim a fresh slot");
         assert_eq!(store().slots[0].state, P_WANT);
         assert_eq!(store().slots[0].retry_at, None, "re-queuing clears the elapsed wait");
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// **P2 (Codex review on PR #187).** The fresh-miss gate above is the LEAST important of the
@@ -2915,7 +2802,7 @@ mod tests {
         let path = key_for(sid, "/library/metadata/4243/thumb", 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -2948,7 +2835,7 @@ mod tests {
         let (_, rearmed2) = residency_counts_for_test();
         assert_eq!(rearmed2, rearmed0 + 1, "and the settle is what the counter records");
 
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// The same narrowing for the other existing-slot re-arm: a `P_RETRY` slot whose backoff has
@@ -2961,7 +2848,7 @@ mod tests {
         let path = key_for(sid, "/library/metadata/4244/thumb", 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -2995,7 +2882,7 @@ mod tests {
         assert_eq!(store().slots[0].state, P_WANT, "a settled draw re-queues it");
         assert_eq!(store().slots[0].retry_at, None, "clearing the elapsed wait");
 
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// The two counters behind `posters: residency lost=… rearmed=…` (issue #107): the route
@@ -3013,7 +2900,7 @@ mod tests {
         let path = key_for(sid, "/library/metadata/42/thumb", 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -3041,7 +2928,7 @@ mod tests {
         let (_, rearmed2) = residency_counts_for_test();
         assert_eq!(rearmed2, rearmed1 + 1, "the EVICTED->WANT re-arm must count exactly once");
 
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// **P1 (Codex review on PR #182, `lookup`'s P_EVICTED branch, poster.rs:564).** Without the
@@ -3062,7 +2949,7 @@ mod tests {
         let path = key_for(sid, "/library/metadata/42/thumb", 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -3107,7 +2994,7 @@ mod tests {
              eviction after it lands inside the thrash window and must be cooled down"
         );
 
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// The pure decisions behind the residency thrash guard (see `evict_was_rapid`'s module doc):
@@ -3153,7 +3040,7 @@ mod tests {
         let path = key_for(sid, "/library/metadata/42/thumb", 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -3187,7 +3074,7 @@ mod tests {
             "the draw's EVICTED->WANT re-arm must count exactly once"
         );
 
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// **Deterministic deadline progression (adjudication on PR #182, item 2).** The tight-loop
@@ -3205,7 +3092,7 @@ mod tests {
         let path = key_for(sid, "/library/metadata/42/thumb", 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -3235,7 +3122,7 @@ mod tests {
              may recover an EVICTED slot"
         );
 
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// The Draw-probe half of the same deadline: refused one tick short, honored at the deadline
@@ -3248,7 +3135,7 @@ mod tests {
         let path = key_for(sid, "/library/metadata/42/thumb", 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -3280,7 +3167,7 @@ mod tests {
         let (_, rearmed2) = residency_counts_for_test();
         assert_eq!(rearmed2, rearmed0 + 1, "the rearm must count exactly once");
 
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// The escalation the tight-loop test cannot see: driving the app clock forward by exactly
@@ -3299,7 +3186,7 @@ mod tests {
         crate::app::clock::set_replay(now);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -3353,7 +3240,7 @@ mod tests {
             store().slots[0].state = P_READY; // the fast recovery a thrash needs
         }
 
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// The other side of [`evict_was_rapid_only_flags_a_reeviction_inside_the_thrash_window`]:
@@ -3370,7 +3257,7 @@ mod tests {
         crate::app::clock::set_replay(0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -3402,7 +3289,7 @@ mod tests {
             "the reset key rearms on its very next Draw probe, exactly like a fresh key"
         );
 
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// The pure decision behind [`invalidate_due_evictions`]: only a slot an active cooldown
@@ -3438,7 +3325,7 @@ mod tests {
     fn a_due_evicted_slot_invalidates_the_frame_gate_exactly_once() {
         let _g = nj_base::testlock::serial();
         nj_machine::idle::reset_for_test();
-        let mut slots = [Pslot::ZERO; PT_CAP];
+        let mut slots = [const { Pslot::ZERO }; PT_CAP];
         slots[3] = Pslot {
             state: P_EVICTED,
             evict_cooldown_until: Some(2_000),
@@ -3515,7 +3402,7 @@ mod tests {
         let path = key_for(sid, "/library/metadata/42/thumb", 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             let slot = &mut g.slots[0];
             slot.srv = sid;
             slot.cache_gen = nj_platform::imgcache::generation();
@@ -3556,7 +3443,7 @@ mod tests {
              suppressed it"
         );
 
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// A settle snapshot must never write a line when nothing changed - `log_residency_settled`
@@ -3584,14 +3471,14 @@ mod tests {
     /// before it evicts anything), and only once there is none does the oldest SETTLED slot go.
     #[test]
     fn victim_prefers_empty_then_oldest_settled() {
-        let empty = [Pslot::ZERO; PT_CAP];
+        let empty = [const { Pslot::ZERO }; PT_CAP];
         assert_eq!(
             victim(&empty, 7),
             Some(0),
             "an untouched store fills from the front"
         );
 
-        let mut one_hole = [ready(100, 1); PT_CAP];
+        let mut one_hole = std::array::from_fn(|_| ready(100, 1));
         one_hole[40] = Pslot::ZERO;
         assert_eq!(
             victim(&one_hole, 7),
@@ -3599,7 +3486,7 @@ mod tests {
             "an empty slot beats every settled one"
         );
 
-        let mut full = [ready(100, 1); PT_CAP];
+        let mut full: [Pslot; PT_CAP] = std::array::from_fn(|_| ready(100, 1));
         full[17].use_ = 3; // the oldest
         full[52].use_ = 9;
         assert_eq!(
@@ -3609,7 +3496,7 @@ mod tests {
         );
 
         // FAILED is settled too — a 404 must not pin a slot forever.
-        let mut failed = [ready(100, 1); PT_CAP];
+        let mut failed = std::array::from_fn(|_| ready(100, 1));
         failed[8] = Pslot {
             state: P_FAILED,
             use_: 1,
@@ -3675,7 +3562,7 @@ mod tests {
     fn a_due_parked_retry_invalidates_the_frame_gate() {
         let _g = nj_base::testlock::serial();
         nj_machine::idle::reset_for_test();
-        let mut slots = [Pslot::ZERO; PT_CAP];
+        let mut slots = [const { Pslot::ZERO }; PT_CAP];
         slots[3] = Pslot {
             state: P_RETRY,
             retry_at: Some(2_000),
@@ -3737,7 +3624,7 @@ mod tests {
     #[test]
     fn a_warmed_slot_is_evicted_before_anything_the_frame_drew() {
         let f: c_uint = 42;
-        let mut slots = [ready(c_uint::MAX - 1, f); PT_CAP]; // 64 tiles this frame drew
+        let mut slots = std::array::from_fn(|_| ready(c_uint::MAX - 1, f)); // 64 tiles this frame drew
         slots[31] = ready(0, f.wrapping_sub(1)); // …and one warmed a moment ago
         assert_eq!(
             victim(&slots, f),
@@ -3745,7 +3632,7 @@ mod tests {
             "the prefetched slot is the cheapest to throw away"
         );
 
-        let drawn = [ready(5, f); PT_CAP];
+        let drawn = std::array::from_fn(|_| ready(5, f));
         assert_eq!(
             victim(&drawn, f),
             None,
@@ -3754,7 +3641,7 @@ mod tests {
 
         // frame counters wrap (`wrapping_add` in poster_pump), and a warm at frame 0 stamps
         // c_uint::MAX — which must still read as "not this frame" rather than as protection.
-        let mut wrapped = [ready(c_uint::MAX - 1, 0); PT_CAP];
+        let mut wrapped = std::array::from_fn(|_| ready(c_uint::MAX - 1, 0));
         wrapped[2] = ready(0, 0u32.wrapping_sub(1));
         assert_eq!(victim(&wrapped, 0), Some(2));
     }
@@ -3765,12 +3652,12 @@ mod tests {
     #[test]
     fn an_in_flight_slot_is_never_evicted() {
         for st in [P_WANT, P_LOADING, P_DECODED] {
-            let slots = [Pslot {
+            let slots = std::array::from_fn(|_| Pslot {
                 state: st,
                 use_: 0,
                 frame: 0,
                 ..Pslot::ZERO
-            }; PT_CAP];
+            });
             assert_eq!(victim(&slots, 7), None, "state {st} must not be evictable");
         }
     }
@@ -3813,7 +3700,7 @@ mod tests {
         // slot must be rejected before either is even compared
         let evicted = Pslot {
             state: P_EMPTY,
-            ..s
+            ..s.clone()
         };
         assert!(!same_art(&evicted, a, KEY.as_bytes()));
 
@@ -3894,24 +3781,24 @@ mod tests {
     #[test]
     fn idle_of_sees_every_stage_of_a_fetch() {
         assert!(
-            idle_of(&[Pslot::ZERO; PT_CAP]),
+            idle_of(&[const { Pslot::ZERO }; PT_CAP]),
             "an untouched store is idle"
         );
         for st in [P_READY, P_EVICTED, P_FAILED] {
-            let slots = [Pslot {
+            let slots = std::array::from_fn(|_| Pslot {
                 state: st,
                 ..Pslot::ZERO
-            }; PT_CAP];
+            });
             assert!(
                 idle_of(&slots),
                 "settled state {st} is not work in progress"
             );
         }
         for st in [P_WANT, P_LOADING, P_DECODED] {
-            let mut slots = [Pslot {
+            let mut slots = std::array::from_fn(|_| Pslot {
                 state: P_READY,
                 ..Pslot::ZERO
-            }; PT_CAP];
+            });
             slots[63] = Pslot {
                 state: st,
                 ..Pslot::ZERO
@@ -3925,7 +3812,7 @@ mod tests {
 
     #[test]
     fn a_visible_claim_preempts_an_older_prefetch_backlog() {
-        let mut slots = [Pslot::ZERO; PT_CAP];
+        let mut slots = [const { Pslot::ZERO }; PT_CAP];
         for slot in slots.iter_mut().take(12) {
             slot.state = P_WANT;
             slot.visible = false;
@@ -3939,7 +3826,7 @@ mod tests {
 
     #[test]
     fn prefetch_admission_leaves_one_worker_for_visible_work() {
-        let mut slots = [Pslot::ZERO; PT_CAP];
+        let mut slots = [const { Pslot::ZERO }; PT_CAP];
         assert!(warm_admissible(&slots), "an idle queue may look ahead");
 
         slots[9].state = P_LOADING;
@@ -3965,7 +3852,7 @@ mod tests {
         let (_fresh, sid, _) = one_server();
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             g.frame = 1000;
         }
         let key = |n: usize| key_for(sid, &format!("/library/metadata/{}/thumb", 9000 + n), 2, 2, 0);
@@ -4001,7 +3888,7 @@ mod tests {
             "the worker served a row that already left the screen"
         );
         drop(g);
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// The store's rule for a stale request: last resort only, drawn demand only, never in flight.
@@ -4044,7 +3931,7 @@ mod tests {
     /// stays behind every one of them.
     #[test]
     fn queued_requests_are_served_most_recently_drawn_first() {
-        let mut slots = [Pslot::ZERO; PT_CAP];
+        let mut slots = [const { Pslot::ZERO }; PT_CAP];
         slots[3] = want(10, 100, true); // drawn long ago
         slots[9] = want(40, 400, true); // newest frame, drawn second
         slots[20] = want(40, 399, true); // newest frame, drawn first: reading order
@@ -4071,7 +3958,7 @@ mod tests {
         let path = key_for(sid, "/library/metadata/7001/thumb", 2, 2, 0);
         {
             let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
+            g.slots = [const { Pslot::ZERO }; PT_CAP];
             g.frame = 5;
             g.clock = 10;
         }
@@ -4091,7 +3978,7 @@ mod tests {
         assert!(!g.slots[0].ahead && g.slots[0].visible && g.slots[0].frame == 5,
             "drawn once, it is an ordinary visible slot: no longer reclaimable as lookahead");
         drop(g);
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     #[test]
@@ -4099,14 +3986,14 @@ mod tests {
         let (_fresh, sid, _) = one_server();
         let a = key_for(sid, "/library/metadata/7002/thumb", 2, 2, 0);
         let b = key_for(sid, "/library/metadata/7003/thumb", 2, 2, 0);
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
         assert_eq!(lookup(sid, &a, Touch::Ahead).1, Warm::Claimed);
         assert_eq!(lookup(sid, &b, Touch::Ahead).1, Warm::Full,
             "one speculative fetch in flight spends the whole allowance, exactly as for a Warm");
         store().slots[0].state = P_EVICTED;
         assert_eq!(lookup(sid, &a, Touch::Ahead).1, Warm::Known);
         assert_eq!(store().slots[0].state, P_EVICTED, "only a Draw re-arms an evicted slot");
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     /// **A visible miss always wins a slot.** Even a store with nothing but lookahead in it gives
@@ -4129,7 +4016,7 @@ mod tests {
         assert!(g.slots[23].visible && !g.slots[23].ahead);
         assert_eq!(g.slots.iter().filter(|s| s.ahead).count(), PT_CAP - 1);
         drop(g);
-        store().slots = [Pslot::ZERO; PT_CAP];
+        store().slots = [const { Pslot::ZERO }; PT_CAP];
     }
 
     #[test]
@@ -4148,10 +4035,10 @@ mod tests {
         assert_eq!(ahead_victim(&mixed, f), None,
             "below the lookahead cap with every ordinary slot protected: no slot, the warming stops");
         // A drawn-this-frame slot is never a victim, protected or not.
-        let drawn = [ready(1, f); PT_CAP];
+        let drawn = std::array::from_fn(|_| ready(1, f));
         assert_eq!(ahead_victim(&drawn, f), None);
         // Empty first.
-        let mut one_hole = [ready(1, 3); PT_CAP];
+        let mut one_hole = std::array::from_fn(|_| ready(1, 3));
         one_hole[40] = Pslot::ZERO;
         assert_eq!(ahead_victim(&one_hole, f), Some(40));
     }

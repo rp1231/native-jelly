@@ -4,6 +4,11 @@
 
 pub(crate) fn converts_on_server() -> &'static str { nj_platform::i18n::msg::core_converts_on_server() }
 
+/// The separator between the parts of one printed line — `S2 · E5 · 8 min left` — spaced middot.
+/// One spelling for the joins that build such lines in text (Continue Watching's caption and
+/// footer, the episode address); a line whose dot is a different ink is `widgets::dotted_run`.
+pub(crate) const DOT_SEP: &str = " \u{00b7} ";
+
 /// Compact duration for meta lines — "2h 15m" / "45m" (Info card tags, player HUD context).
 pub(crate) fn dur_short(ms: i64) -> String {
     let mins = (ms / 60_000).max(0);
@@ -83,6 +88,32 @@ pub(crate) fn time_of_day(unix_s: i64, offset_s: i64) -> String {
     format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
 }
 
+/// Names the dynamic range carried by the selected video. SDR needs no badge.
+pub(crate) fn dynamic_range(hdr: bool, dolby_vision: bool) -> Option<&'static str> {
+    match (hdr, dolby_vision) {
+        (_, true) => Some("Dolby Vision"),
+        (true, false) => Some("HDR"),
+        (false, false) => None,
+    }
+}
+
+pub(crate) fn finish_unix_s(now_s: i64, pos_ns: i64, dur_ns: i64) -> Option<i64> {
+    let left = dur_ns.saturating_sub(pos_ns.max(0));
+    if left <= 0 {
+        return None;
+    }
+    let seconds = left / 1_000_000_000 + i64::from(left % 1_000_000_000 != 0);
+    now_s.checked_add(seconds)
+}
+
+#[cfg(test)]
+#[test]
+fn finish_clock_requires_remaining_media_and_rounds_up_partial_seconds() {
+    assert_eq!(finish_unix_s(86_390, 55_000_000_000, 66_500_000_000), Some(86_402));
+    assert_eq!(finish_unix_s(86_390, 0, 0), None);
+    assert_eq!(finish_unix_s(86_390, 10_000_000_000, 10_000_000_000), None);
+}
+
 /// Playback clock — "1:23:45" past the hour, else "3:45" (scrubber clocks, chapter stamps).
 pub(crate) fn clock(ms: i64) -> String {
     let s = (ms / 1000).max(0);
@@ -122,7 +153,7 @@ pub(crate) fn episode_address(season: i64, index: i64) -> String {
     if index > 0 {
         parts.push(nj_platform::i18n::msg::core_episode(index));
     }
-    parts.join(" \u{b7} ")
+    parts.join(DOT_SEP)
 }
 
 /// A collection's size — `"1 item"`, `"12 items"`. ONE formatter for the collection page's meta
@@ -163,7 +194,7 @@ pub(crate) fn shared_by(handle: &str) -> Option<String> {
 /// they read identically to the first. It was three separate literals before, with nothing keeping
 /// them in step.
 pub(crate) fn episode_kicker(season: i64, index: i64, title: &str) -> String {
-    format!("{} \u{b7} {title}", episode_ordinal(season, index))
+    format!("{}{DOT_SEP}{title}", episode_ordinal(season, index))
 }
 
 /// The media badge for a video version — `"4K"` / `"1080p"` / `"SD"`, or None when the item has no
@@ -209,6 +240,16 @@ pub(crate) fn resolution(res: &str, width: i64, height: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::resolution;
+
+    /// Plyn #1348: Detail names the file's dynamic range beside its resolution; Dolby Vision
+    /// outranks the HDR base layer it carries, and SDR needs no chip.
+    #[test]
+    fn the_dynamic_range_chip_names_dolby_vision_over_hdr_and_nothing_for_sdr() {
+        assert_eq!(super::dynamic_range(false, false), None);
+        assert_eq!(super::dynamic_range(true, false), Some("HDR"));
+        assert_eq!(super::dynamic_range(true, true), Some("Dolby Vision"));
+        assert_eq!(super::dynamic_range(false, true), Some("Dolby Vision"));
+    }
 
     /// A time of day is the local wall clock: the offset applies, and it wraps past midnight.
     #[test]

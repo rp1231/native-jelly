@@ -69,7 +69,7 @@ fn channel_numbers(ps: &crate::route::PlaybackSession) -> impl Iterator<Item = &
 /// The fields [`PlayerScreen::write`] canonicalises, for the recorder's shape pin (§5.4).
 pub(crate) const SHAPE: &str =
     "PlayerScreen{hud:{focus:i32,btn:i32,tab:i32,until:u32,dismissed:bool,visible_at_press:bool,\
-     offer:Option<(u32,i64)>,was_standin:bool},scrub:{dir:i32,hold:bool,reveal:bool,drag:bool,\
+     offer:Option<(u32,i64)>,was_standin:bool},back_motion:{position:Option<(f32,f32)>,anchor:Option<Option<(f32,f32)>>},scrub:{dir:i32,hold:bool,reveal:bool,drag:bool,\
      ns:i64,commit_at:u32},transport_tap:bool,seek_burst:Option<(i64,u32)>,queued_jump:Option<i64>,origin:Option<u32>,repair_alert:{open:bool,confirm:bool,scroll:u32},\
      channel:{typed:str,on:Option<str>,previous:Option<str>,held:bool}}";
 
@@ -122,8 +122,37 @@ pub(crate) enum HudPolicy {
     Hidden,
 }
 
+/// Motion must travel four logical pixels from the last delivered position after Back.
+#[derive(Default)]
+struct BackMotion {
+    position: Option<(f32, f32)>,
+    // Outer None is open. Inner None awaits the first pointer sample.
+    anchor: Option<Option<(f32, f32)>>,
+}
+
+impl BackMotion {
+    fn moved(&mut self, x: f32, y: f32) -> bool {
+        self.position = Some((x, y));
+        match self.anchor {
+            None => true,
+            Some(None) => {
+                self.anchor = Some(self.position);
+                false
+            }
+            Some(Some((ax, ay))) => {
+                if (x - ax).abs() + (y - ay).abs() < 4.0 {
+                    return false;
+                }
+                self.anchor = None;
+                true
+            }
+        }
+    }
+}
+
 pub(crate) struct PlayerScreen {
     entry: EntryId,
+    back_motion: BackMotion,
     /// The transport HUD's timer, cursor, dismissal and control-row edges.
     pub(crate) hud: HudState,
     /// The scrub-seek gesture, including its preview position.
@@ -174,6 +203,8 @@ pub(crate) struct PlayerScreen {
     failure_up: bool,
     /// The transport clocks' prewarm memo — a render resource, not logical state (`prepare`).
     clock_warm: crate::appkit::player_hud::ClockWarm,
+    /// The app's wall-clock sample for this frame's finish estimate.
+    pub(crate) wall_unix_s: Option<i64>,
     /// A Live TV channel number being typed on the remote's number keys.
     channel_entry: ChannelEntry,
     /// The Live TV channel playing at the last Tick, and the one before it: `0` typed first tunes
@@ -189,6 +220,7 @@ impl PlayerScreen {
     pub(crate) fn new(entry: EntryId) -> Self {
         Self {
             entry,
+            back_motion: BackMotion::default(),
             hud: HudState::IDLE,
             scrub: Scrub::IDLE,
             transport_tap: false,
@@ -211,6 +243,7 @@ impl PlayerScreen {
             failure_sel: 0,
             failure_up: false,
             clock_warm: Default::default(),
+            wall_unix_s: None,
             channel_entry: ChannelEntry::default(),
             on_channel: None,
             previous_channel: None,
@@ -244,6 +277,7 @@ impl PlayerScreen {
     /// is retired; a real stop ends the session, so the HUD's timer, its dismissal and the Up Next
     /// countdown go with it.
     pub(crate) fn transport_reset(&mut self, for_reload: bool) {
+        self.back_motion = BackMotion::default();
         self.row.reset_title();
         self.render.preview.release();
         self.transport_tap = false;
@@ -286,6 +320,7 @@ impl PlayerScreen {
             self.hud.nav.btn,
             self.hud.nav.tab,
             now,
+            self.wall_unix_s,
             self.transport,
             measure,
             meta,
@@ -415,6 +450,11 @@ impl PlayerScreen {
             mix(pos as u64);
             mix(crate::player::seek_display_ns() as u64);
             mix(crate::player::TX.scrub_ns.load(Relaxed) as u64);
+            if let Some(finish) = self.wall_unix_s
+                .and_then(|now| crate::ui::fmt::finish_unix_s(now, pos, crate::player::duration_ns()))
+            {
+                mix(finish.div_euclid(60) as u64);
+            }
         }
         mix(u64::from(crate::player::TX.paused.load(Relaxed)));
         // …subtitles are NOT conditional: they are drawn on every frame of the route, HUD or no
@@ -448,8 +488,13 @@ impl PlayerScreen {
     /// gated HERE, not just at the draw call site, so [`Self::clock_fingerprint`] (which calls this
     /// too) sees the same answer the frame draws.
     pub(crate) fn hud_up(&self, ps: &crate::route::PlaybackSession, now: u32) -> bool {
-        self.hud.visible(ps, now, crate::player::TX.paused.load(std::sync::atomic::Ordering::Relaxed))
+        !self.back_cursor_hidden()
+            && self.hud.visible(ps, now, crate::player::TX.paused.load(std::sync::atomic::Ordering::Relaxed))
             && self.hud_policy != HudPolicy::Hidden
+    }
+
+    pub(crate) fn back_cursor_hidden(&self) -> bool {
+        self.back_motion.anchor.is_some()
     }
 
     /// **Push this frame's [`HudPolicy`]** (`app/run.rs`, from `bridge::player_hud_policy`) — and
@@ -608,6 +653,10 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
                 self.publish();
                 Handled::Yes
             }
+            ScreenEvent::Cover | ScreenEvent::Suspend | ScreenEvent::WillLeave(_) => {
+                self.back_motion = BackMotion::default();
+                Handled::Yes
+            }
             ScreenEvent::Unmount => {
                 // The GL names in the subtitle set are OWNED. A static could never be told that a
                 // playback had ended; an instance is told exactly once.
@@ -636,21 +685,44 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
                         }
                         Handled::Yes
                     }
-                    InputKind::Key { key, sym, wcode, edge, .. } => {
-                        self.handle_key(ps, consts::classify_input(*key, *sym, *wcode), *edge, input.at.ms, fx, H::metadata(cx))
+                    InputKind::Key { key, sym, wcode, edge, at_edge } => {
+                        let classified = consts::classify_input(*key, *sym, *wcode);
+                        if classified == consts::Key::PointerHidden {
+                            return Handled::Yes;
+                        }
+                        if *edge == Edge::Down && !at_edge {
+                            if *key != nj_machine::machine::Key::Other || consts::is_remote_bound(*sym, *wcode) {
+                                self.hud.note_fresh_press(ps, input.at.ms, crate::player::TX.paused.load(std::sync::atomic::Ordering::Relaxed));
+                            }
+                            if matches!(classified, consts::Key::Up | consts::Key::Down
+                                | consts::Key::Left { alt: false } | consts::Key::Right { alt: false })
+                            {
+                                self.back_motion.anchor = None;
+                            }
+                        }
+                        self.handle_key(ps, classified, *edge, input.at.ms, fx, H::metadata(cx))
                     }
-                    InputKind::Click { hit, x, .. } => {
-                        self.handle_click(ps, *hit, *x, input.at.ms, fx)
+                    InputKind::Click { hit, x, y } => {
+                        self.back_motion.position = Some((*x, *y));
+                        // A Back in this batch may have hidden the controls in the front hit map.
+                        let hit = if self.back_motion.anchor.take().is_some() { None } else { *hit };
+                        self.handle_click(ps, hit, *x, input.at.ms, fx)
                     }
                     // §7.5: a drag drives its CONTROL. Only the scrubber has one here, and only
                     // once a click has seated the gesture on it — a drag that began anywhere else
                     // must not capture the bar the moment it passes over it.
-                    InputKind::Drag { x, .. } => self.handle_drag(*x, input.at.ms),
+                    InputKind::Drag { x, y, .. } => {
+                        self.back_motion.position = Some((*x, *y));
+                        self.handle_drag(*x, input.at.ms)
+                    }
                     // Pointer MOTION over the bare transport raises it and clears a hand
                     // dismissal, which is how a Magic Remote user finds the HUD over full-screen
                     // video. `app/run.rs`'s own motion arm did this and then RETURNED, so the page
                     // never saw a pointer event at all.
-                    InputKind::Pointer { .. } => {
+                    InputKind::Pointer { x, y, .. } => {
+                        if !self.back_motion.moved(*x, *y) {
+                            return Handled::Yes;
+                        }
                         self.drop_transport_tap();
                         self.seek_burst.reset();
                         self.hud.dismissed = false;
@@ -977,12 +1049,21 @@ impl PlayerScreen {
                 }
                 Handled::Yes
             }
-            // The STOP key and a plain BACK (nothing else open — an overlay's own BACK is answered
-            // by `PlayerOverlayScreen::key` before this screen ever sees the press, since the
-            // overlay is a SURFACE and owns input while it is up) both perform the same ritual
-            // `key_back`/the Stop arm did.
+            // The surface or failure handler has already had its chance to answer Back.
+            Key::Back if edge == Edge::Down && self.hud.visible_at_press && !self.back_cursor_hidden() => {
+                self.back_motion.anchor = Some(self.back_motion.position);
+                self.hud.dismissed = true;
+                self.hud.until = 0;
+                self.hud.nav = input::HudNav::HOME;
+                self.scrub.ns = -1;
+                self.scrub.commit_at = 0;
+                self.scrub.disengage();
+                self.publish();
+                Handled::Yes
+            }
             Key::Stop | Key::Back => {
                 if edge == Edge::Down {
+                    self.back_motion = BackMotion::default();
                     Self::ask(fx, PlayerReq::Exit);
                 }
                 Handled::Yes
@@ -1424,6 +1505,14 @@ impl LogicalState for PlayerScreen {
         c.option(self.hud.last_offer.as_ref(), |c, (kind, at)| {
             c.u32(*kind as u32).u64(*at as u64);
         });
+        c.option(self.back_motion.position.as_ref(), |c, (x, y)| {
+            c.f32(*x).f32(*y);
+        });
+        c.option(self.back_motion.anchor.as_ref(), |c, anchor| {
+            c.option(anchor.as_ref(), |c, (x, y)| {
+                c.f32(*x).f32(*y);
+            });
+        });
         c.u32(self.scrub.dir as u32)
             .bool(self.scrub.hold)
             .bool(self.scrub.reveal)
@@ -1465,7 +1554,7 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Screen<H> for Playe
     fn prepare(&mut self, _b: &mut Budget, cx: &Cx<'_, H>) {
         let ps = H::session(cx);
         if self.transport && self.hud_drawn(ps, cx.tick.ms) {
-            self.clock_warm.queue_live(ps);
+            self.clock_warm.queue_live(ps, self.wall_unix_s);
         }
     }
     /// The playing item's UltraBlur envelope: what every panel over this page dims through.
@@ -1845,7 +1934,7 @@ mod step_ladder_tests {
     }
 
     fn fresh(page: &mut PlayerScreen) {
-        page.hud.visible_at_press = true;
+        page.hud.until = 5_000;
     }
 
     /// The census's other half: a control the frame does NOT draw registers no stop, so a click
@@ -2080,6 +2169,36 @@ mod step_ladder_tests {
         }
     }
 
+    #[test]
+    fn back_dismisses_the_visible_transport_then_exits_after_pointer_drift() {
+        let _g = nj_base::testlock::serial();
+        let mut page = PlayerScreen::new(ENTRY);
+        page.hud.until = 5_000;
+        let mut out = Vec::new();
+        let mut present = nj_machine::present::Present::new();
+        let mut motion = |page: &mut PlayerScreen, x: f32| {
+            let event = ScreenEvent::<TestHost>::Input(InputEvent {
+                kind: InputKind::Pointer { x, y: 200.0, hit: None },
+                at: Tick { ms: 1_000, dt_us: 0 },
+                source: Source::Sdl,
+            });
+            page.step(&event, &cx(), &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present));
+        };
+        motion(&mut page, 200.0);
+        assert_eq!(press(&mut page, 0, WCODE_BACK, Edge::Down), (Handled::Yes, vec![]));
+        motion(&mut page, 201.0);
+        motion(&mut page, 199.0);
+        assert!(page.hud.dismissed);
+        assert_eq!(press(&mut page, 0, WCODE_BACK, Edge::Down).1, vec![PlayerReq::Exit]);
+
+        let mut page = PlayerScreen::new(ENTRY);
+        motion(&mut page, 200.0);
+        assert!(press(&mut page, 0, WCODE_BACK, Edge::Down).1.is_empty());
+        motion(&mut page, 204.0);
+        assert!(!page.hud.dismissed);
+        assert!(press(&mut page, 0, WCODE_BACK, Edge::Down).1.is_empty());
+    }
+
     /// Port of `key_player_updown`: from the scrubber, UP walks to the control row and DOWN to the
     /// tabs; from either, the return trip goes back to the scrubber.
     #[test]
@@ -2092,6 +2211,8 @@ mod step_ladder_tests {
         assert_eq!(page.hud.nav.focus, 1, "scrubber -> control row");
         press(&mut page, SDLK_UP, 0, Edge::Down);
         assert_eq!(page.hud.nav.focus, 0, "control row has nothing above: hides+reparks");
+        press(&mut page, SDLK_DOWN, 0, Edge::Down);
+        assert_eq!(page.hud.nav.focus, 0, "the first Down reveals the hidden HUD");
         press(&mut page, SDLK_DOWN, 0, Edge::Down);
         assert_eq!(page.hud.nav.focus, 2, "scrubber -> tabs");
         press(&mut page, SDLK_DOWN, 0, Edge::Down);
@@ -2282,7 +2403,7 @@ mod scrub_ownership_tests {
     /// below begins from.
     fn page_on_the_bar() -> PlayerScreen {
         let mut page = PlayerScreen::new(ENTRY);
-        page.hud.visible_at_press = true;
+        page.hud.until = 5_000;
         page.hud.nav.focus = 0;
         page
     }
@@ -2458,7 +2579,9 @@ mod scrub_ownership_tests {
                 assert_eq!(page.scrub.ns, DEFAULT_HOP);
                 key(&mut page, consts::WCODE_REWIND, Edge::Repeat, 1_150);
             } else {
-                page.hud.visible_at_press = true;
+                // The transport is on screen again when the press samples it.
+                page.hud.until = 5_000;
+                page.hud.dismissed = false;
                 key(&mut page, SDLK_RIGHT, Edge::Down, 1_100);
                 assert_eq!(page.scrub.ns, 2 * DEFAULT_HOP);
             }
@@ -2487,7 +2610,8 @@ mod scrub_ownership_tests {
     #[test]
     fn instant_dpad_is_opt_in_and_never_arms_a_repeat_or_release_seek() {
         let _g = nj_base::testlock::serial();
-        let _f = Fixture::new(true);
+        // Playing, so the transport is hidden when each press samples it.
+        let _f = Fixture::new(false);
         let _i = player_hud::SkipIntervalGuard::set(crate::catalog::session::SkipInterval::Seconds10);
         struct Restore(crate::route::InstantDpadSeeking);
         impl Drop for Restore { fn drop(&mut self) { crate::route::restore_instant_dpad_seeking(self.0); } }

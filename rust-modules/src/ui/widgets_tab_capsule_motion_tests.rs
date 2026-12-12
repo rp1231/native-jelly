@@ -549,9 +549,9 @@ fn the_lift_never_spends_the_labels_contrast() {
 /// [`profile_chip_with`]'s capsule wears the face [`track_alpha_for`] solved against pixels ~800px
 /// away, and the unfurled capsule's whole content is a name in [`theme::TEXT_PRIMARY`]. Where
 /// the two grounds agree the shared face is exactly right, which is the arrangement's whole
-/// argument; where they do not, the chip carries a promise nobody made about it. Nothing
-/// darkens the top band before this — [`HERO_BASE_SCRIM_Y0`] is 367 and [`HERO_SCRIM_TOP`]
-/// 162 — so both grounds are raw backdrop, and `gfx::sample_ground`'s census puts the MEDIAN
+/// argument; where they do not, the chip carries a promise nobody made about it. Little darkens
+/// the top band before this — the hero's vignette (`nj_gfx::gfx::shade`) is bare at the top centre
+/// and ~0.29 at the chip — so both grounds are close to raw backdrop, and `gfx::sample_ground`'s census puts the MEDIAN
 /// span at 26.8 L* across the track alone.
 ///
 /// Written as a test so the number cannot drift silently in EITHER direction: tightening the

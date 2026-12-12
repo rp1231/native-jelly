@@ -26,9 +26,26 @@ pub(crate) struct ChromeSnapshot {
     initial: std::ffi::CString,
     name: std::ffi::CString,
     name_w: f32,
+    wall_clock: Option<(i64, std::ffi::CString)>,
 }
 
 impl ChromeSnapshot {
+    pub(crate) fn set_wall_clock(&mut self, unix_s: Option<i64>) -> bool {
+        let minute = unix_s.map(|s| s.div_euclid(60));
+        if self.wall_clock.as_ref().map(|(minute, _)| *minute) == minute {
+            return false;
+        }
+        self.wall_clock = unix_s.zip(minute).and_then(|(s, minute)| {
+            let face = crate::ui::fmt::time_of_day(s, crate::ui::fmt::local_offset_s(s));
+            std::ffi::CString::new(face).ok().map(|text| (minute, text))
+        });
+        true
+    }
+
+    pub(crate) fn wall_clock(&self) -> Option<&std::ffi::CStr> {
+        self.wall_clock.as_ref().map(|(_, text)| text.as_c_str())
+    }
+
     pub(crate) fn refresh(&mut self, measure: &dyn Measure, directory: DirectoryView<'_>) {
         self.refresh_with_profile(measure, directory, None);
     }
