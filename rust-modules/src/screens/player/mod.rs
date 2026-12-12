@@ -1554,7 +1554,7 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Screen<H> for Playe
     fn prepare(&mut self, _b: &mut Budget, cx: &Cx<'_, H>) {
         let ps = H::session(cx);
         if self.transport && self.hud_drawn(ps, cx.tick.ms) {
-            self.clock_warm.queue_live(ps);
+            self.clock_warm.queue_live(ps, self.wall_unix_s);
         }
     }
     /// The playing item's UltraBlur envelope: what every panel over this page dims through.
