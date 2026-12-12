@@ -1239,13 +1239,6 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // by `owns_input()` above.
     } else if et == SDL_MOUSEBUTTONDOWN {
         app.last_input = clock::now();
-        let (x, y) = ptr_xy(&app.ev);
-        let on_control = app.pages.input.hit.top_at(x, y).is_some();
-        if app.ptr.click_is_ok(on_control, cursor_is_transparent()) {
-            app.ptr.ok_from_click = true;
-            remote_synth_key_edge(SDLK_RETURN, 0, true);
-            return;
-        }
         {
             let (cx, cy) = ptr_xy(&app.ev);
             if app.boot_initial.is_none() {
@@ -1323,10 +1316,6 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // `owns_input()`'s click arm above and never reaches this chain.
     } else if et == SDL_MOUSEBUTTONUP {
         app.last_input = clock::now();
-        if std::mem::take(&mut app.ptr.ok_from_click) {
-            remote_synth_key_edge(SDLK_RETURN, 0, false);
-            return;
-        }
         {
             let (cx, cy) = ptr_xy(&app.ev);
             if app.boot_initial.is_none() {
@@ -3438,7 +3427,6 @@ mod lifecycle_regression_tests {
         );
         content_requests(&mut app, &fr);
         assert!(app.ptr.cur_hidden);
-        assert!(app.ptr.click_is_ok(true, true));
         assert!(super::super::bridge::player(&app.pages).unwrap().hud.dismissed);
 
         motion(&mut app, &mut fr, 499);

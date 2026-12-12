@@ -33,7 +33,6 @@ pub(crate) struct Pointer {
     pub(crate) cur_hidden: bool, // the cursor is hidden right now
     back_hidden: bool,
     back_installed: bool, // Back's hide was the one that hid the pointer
-    pub(crate) ok_from_click: bool,
     pub(crate) mot_accum: f32,   // motion accumulated since D-pad mode was entered, in logical px
     pub(crate) prev_mx: f32,     // last motion's position, for that accumulation (-1 = none yet)
     pub(crate) prev_my: f32,
@@ -59,7 +58,6 @@ impl Pointer {
         cur_hidden: false,
         back_hidden: false,
         back_installed: false,
-        ok_from_click: false,
         mot_accum: 0.0,
         prev_mx: -1.0,
         prev_my: -1.0,
@@ -69,15 +67,16 @@ impl Pointer {
         edge: EdgeScroll::IDLE,
     };
 
+    /// Pointer motion: the compositor puts LG's pointer back on its own (`boot::hide_cursor`), so
+    /// this is bookkeeping — except while Back holds the pointer down through drift.
     pub(crate) fn note_cursor_motion(&mut self) {
         if self.cur_hidden && !self.back_hidden {
-            unsafe { super::boot::show_cursor_after_motion(); }
             self.cur_hidden = false;
         }
     }
 
-    /// Mirror the player's Back hold. Motion that wakes the transport shows the pointer; any
-    /// other release restores only a hide Back itself installed, not one the D-pad or idle timer
+    /// Mirror the player's Back hold. Motion that wakes the transport releases the pointer; any
+    /// other release releases only a hide Back itself installed, not one the D-pad or idle timer
     /// had already put up.
     pub(crate) fn sync_back_cursor(&mut self, state: BackCursor) {
         let held = state == BackCursor::Held;
@@ -91,11 +90,6 @@ impl Pointer {
         } else if state == BackCursor::Woken || self.back_installed {
             self.note_cursor_motion();
         }
-    }
-
-    pub(crate) fn click_is_ok(&self, on_control: bool, transparent: bool) -> bool {
-        transparent && (self.back_hidden
-            || (self.dpad_mode && (self.mot_accum < DPAD_MOTION_GATE || !on_control)))
     }
 }
 
