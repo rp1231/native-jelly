@@ -69,23 +69,30 @@ keep their control-specific alignment; centering the panel does not center its p
 This is the part most easily broken by accident, so it is the part worth knowing before you change a
 backdrop.
 
-Hero text is protected by a two-dimensional field, and the arithmetic is deliberately pure so a test
-can grade it. `widgets.rs`'s `hero_scrim_a` doc says it plainly: the contract "is graded on it: this
-is the arithmetic the anchor table in this module's tests reads, so the promise and the paint cannot
-come from two different curves."
+Hero text is protected by the hero's SHADE, a black vignette after Plyn (#1568, #1633, #1705,
+#1709), and its arithmetic is deliberately pure so a test can grade it:
+[rust-modules/gfx/src/gfx/shade.rs](rust-modules/gfx/src/gfx/shade.rs)'s `field_alpha` is the vertex
+shader's arithmetic term for term, on the very uniforms the shader is handed, so the promise and the
+paint cannot come from two different curves.
 
-- Vertical ramp, [rust-modules/src/ui/landing_hero.rs](rust-modules/src/ui/landing_hero.rs):
-  zero above `HERO_BASE_SCRIM_Y0` (0.34 of the screen, 367), `foot * MID_WEIGHT` at `KNEE_Y` (0.65
-  of the screen, 702), and `foot = 0.30 + 0.64 * hero_a` at the bottom. The text stack builds upward
-  from `TEXT_BOTTOM` 692 in a column of `COL_W` 660.
-- Horizontal wedge plus a feathered bottom-right corner, `widgets.rs`: `hero_scrim_a` and
-  `hero_scrim_right_a`, painted as three quads whose quad 0 to quad 1 seam is host-gradeable because
-  it is the one structural bug the component can have.
+- A bottom fade: nothing above the lowest quarter of the panel, rising linearly to 0.55 at its foot.
+- A radial vignette: `smoothstep(0.30, 0.95, r)` around a centre on the top edge at 0.667 of the
+  width (reach 0.85 of the longer side), at 0.80, lighter toward the top. The two composite
+  `1 - (1 - bottom)(1 - radial)`, so the left copy column and the foot carry the shade and the
+  picture's upper right stays bare.
+- Detail moves continuously into a trailer shape as its title travels to the compact corner
+  (`landing_hero::detail_shade`): the radial term fades out, the bottom fade reaches up to 520 and
+  bends toward `1 - t^4`, and a full-width top band rises behind the compact title.
 
-Both halves scale by the screen's own hero fade, so the field leaves with the hero instead of
-lingering over the shelves.
+The shade scales with the screen's own hero fade, and on Home with how far the art has dissolved
+in (the larger of the incoming and outgoing layers'), so it neither lingers over the shelves nor
+flashes in ahead of a picture. It is drawn per vertex of the field mesh, folded into the wash's own
+pass where the wash is drawn (`AmbientWash::draw_ground`) and as one blended layer elsewhere
+(`Painter::vignette`). The text stack builds upward from `TEXT_BOTTOM` 692 in a column of `COL_W`
+660. `widgets_hero_scrim_tests` grades every hero line where it starts at 3:1 over bright art and
+2.5:1 over blown white; the far end of a long line sits lighter, which is the look's trade.
 
-**Anything that changes what sits behind hero text must re-grade the anchor table.** Still artwork
+**Anything that changes what sits behind hero text must re-grade that table.** Still artwork
 has a knowable worst case, which is what the PMS `blur` hash is for. Video does not.
 
 For text sitting directly on a piece of artwork, the answer is `art_scrim`: `STILL_SCRIM_H` 112 px

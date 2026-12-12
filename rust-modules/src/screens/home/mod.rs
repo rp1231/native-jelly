@@ -25,7 +25,7 @@ use crate::ui::icons::Icon;
 use crate::ui::label::{Label, VAlign};
 use crate::ui::linked_heading::{self, LinkedHeading};
 use crate::ui::landing_hero::{
-    base_scrim_ramp, stack_top as hero_stack_top, COL_W as HERO_COL_W,
+    stack_top as hero_stack_top, COL_W as HERO_COL_W,
     TEXT_BOTTOM as HERO_TEXT_BOTTOM,
 };
 use nj_machine::machine::{
@@ -307,43 +307,32 @@ impl Backdrop {
         });
     }
 
+    /// **The hero's shade** (`nj_gfx::gfx::shade`'s black vignette), at the hero's fade times how
+    /// far the art is revealed — the larger of the incoming and the outgoing layer's, so a flip
+    /// keeps it through the slide (Plyn #1705). Before any art has dissolved in there is nothing
+    /// to shade, and a full-strength vignette over the bare wash would flash in ahead of it.
+    fn shade(&self, env: &Env) -> nj_gfx::gfx::shade::Vignette {
+        let art = reveal(self.tex.0, &self.art).max(reveal(self.outgoing_tex.0, &self.outgoing_art));
+        let k = env.hero_a * art;
+        nj_gfx::gfx::shade::Vignette::at_strength(if k > 0.01 { k } else { 0.0 })
+    }
+
     fn draw(&self, p: Painter, env: &Env, slide: Option<(f32, f32)>) {
         let incoming_a = reveal(self.tex.0, &self.art);
         let outgoing_a = reveal(self.outgoing_tex.0, &self.outgoing_art);
-        // THE GROUND: the wash, the one art layer dissolving over it (the snap dive, or the art
-        // fading in) and the atmospheric ramp over both, as ONE pass per pixel
-        // (`AmbientWash::draw_ground`). A hero FLIP slides two art layers, which one pass cannot
-        // carry, so there the art and the ramp stay layers of their own.
         let wash = !wash_hidden(env.sp, incoming_a, slide.map(|_| outgoing_a))
             && !self.wash.is_flat(theme::SURFACE_APP, AmbientWash::FLAT_EPS);
-        let art_in_ground = wash && slide.is_none() && env.sp < HERO_ART_CULL;
-        let ramp = (env.hero_a > 0.01 && slide.is_none()).then(|| hero_ramp(env.hero_a));
-        let ramp_in_ground = wash
-            && self.wash.draw_ground(
-                p,
-                Rect::FULL,
-                art_in_ground.then(|| hero_art(self.tex, env.sp, incoming_a)),
-                ramp,
-            );
-
-        let folded = !wash
-            && env.hero_a > 0.01
-            && env.sp < 0.001
-            && slide.is_none()
-            && self.tex.0 != 0
-            && incoming_a > 0.01
-            && crate::ui::widgets::hero_ground_armed();
-        if folded {
-            crate::ui::widgets::hero_ground(
-                p,
-                self.tex.0,
-                art_rect(self.tex, env.sp, 0.0),
-                incoming_a * (1.0 - env.sp),
-                base_scrim_ramp(env.hero_a),
-                env.hero_a,
-            );
+        let shade = self.shade(env);
+        if wash && slide.is_none() {
+            let art = (env.sp < HERO_ART_CULL).then(|| hero_art(self.tex, env.sp, incoming_a));
+            self.wash.draw_ground(p, Rect::FULL, art, shade);
+            return;
         }
-        if !folded && !art_in_ground && env.sp < HERO_ART_CULL {
+
+        if wash {
+            self.wash.draw(p, Rect::FULL);
+        }
+        if env.sp < HERO_ART_CULL {
             if let Some((out_x, in_x)) = slide {
                 backdrop_art(p, self.outgoing_tex, env.sp, out_x, outgoing_a);
                 backdrop_art(p, self.tex, env.sp, in_x, incoming_a);
@@ -351,26 +340,7 @@ impl Backdrop {
                 backdrop_art(p, self.tex, env.sp, 0.0, incoming_a);
             }
         }
-        if !folded && env.hero_a > 0.01 {
-            if !ramp_in_ground {
-                let [y0, knee, mid, foot] = base_scrim_ramp(env.hero_a);
-                p.rect(
-                    Rect::new(0.0, y0, SCR_W, knee - y0),
-                    0.0,
-                    theme::scrim(0.0),
-                    theme::scrim(mid),
-                    0.0,
-                );
-                p.rect(
-                    Rect::new(0.0, knee, SCR_W, SCR_H - knee),
-                    0.0,
-                    theme::scrim(mid),
-                    theme::scrim(foot),
-                    0.0,
-                );
-            }
-            crate::ui::widgets::hero_scrim(p, env.hero_a, false);
-        }
+        p.vignette(Rect::FULL, shade);
     }
 }
 
@@ -2873,15 +2843,6 @@ fn backdrop_art(p: Painter, tex: (u32, f32, f32), snap: f32, dx: f32, alpha: f32
         0.0,
         theme::with_a(theme::TINT_WHITE, alpha * (1.0 - snap)),
     );
-}
-/// The hero's atmospheric ramp as the ground carries it — the two `rect`s the layered path draws
-/// (`base_scrim_ramp`: nothing above `y0`, `mid` at the knee, `foot` at the panel's foot).
-fn hero_ramp(hero_a: f32) -> crate::ui::widgets::WashRamp {
-    let [y0, knee, mid, foot] = base_scrim_ramp(hero_a);
-    crate::ui::widgets::WashRamp {
-        ink: theme::scrim(1.0),
-        stops: [(y0, 0.0), (knee, mid), (SCR_H, foot)],
-    }
 }
 /// The un-sliding hero art as the layer [`AmbientWash::draw_ground`] carries — exactly what
 /// [`backdrop_art`] would have drawn at `dx = 0`, down to its skip (a texture of 0 draws no art).

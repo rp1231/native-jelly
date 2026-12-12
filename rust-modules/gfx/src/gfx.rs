@@ -21,6 +21,7 @@ pub mod profile;
 /// The design tokens the renderer draws with: the app ground and scrim ink, the card shading
 /// constants its image shader mirrors, and the type-size ladder.
 pub mod tokens;
+pub mod shade;
 pub use geom::{Crop, Rect};
 pub use geom::Zoom;
 
@@ -140,10 +141,14 @@ const FS_AMBIENT_PLAIN: &CStr = glsl_undithered!("shaders/fs_ambient.frag");
 const VS_AMBIENT: &CStr = glsl!("shaders/vs_ambient.vert");
 const FS_SHADOW: &CStr = glsl!("shaders/fs_shadow.frag");
 const VS_IMG: &CStr = glsl!("shaders/vs_img.vert");
-/// The wash's vertex shader: the dithered twin, and the only one carrying the INK RAMP
-/// ([`draw_ambient_inked`]) — the plain twin behind `draw_grad4` has real corner alpha and no ramp.
+/// The wash's vertex shader: the dithered twin, carrying the hero's SHADE as its ink
+/// ([`draw_ambient_inked`]) — the plain twin behind `draw_grad4` has real corner alpha and no ink.
 const VS_AMBIENT_DITHERED: &CStr =
     glsl!("shaders/vs_ambient.vert", "#define NJ_DITHER_NC\n#define NJ_WASH_INK\n");
+/// The hero's shade as a blended layer of its own ([`draw_shade`]): the same field mesh, its colour
+/// one ink at [`shade::field_alpha`] per vertex, behind the plain (undithered) fragment — a
+/// translucent darkening over a photograph has nothing to band.
+const VS_SHADE: &CStr = glsl!("shaders/vs_ambient.vert", "#define NJ_SHADE\n");
 const VS_IMG_DITHERED: &CStr = glsl_vs_dithered!("shaders/vs_img.vert");
 const VS_SRC_DITHERED: &CStr = glsl_vs_dithered!("shaders/vs_src.vert");
 const FS_IMG: &CStr = glsl!("shaders/fs_img.frag");
@@ -162,7 +167,6 @@ const FS_STILL: &CStr = glsl!("shaders/fs_img.frag", "#define NJ_STILL_GROUND\n"
 /// [`IPROG`] with the plain look if it fails to link, same as [`STILL_IMAGE`]'s own fallback.
 const VS_FOCUS: &CStr = glsl!("shaders/vs_img.vert", "#define NJ_FOCUS\n");
 const FS_FOCUS: &CStr = glsl!("shaders/fs_img.frag", "#define NJ_FOCUS\n");
-const FS_HERO: &CStr = glsl!("shaders/fs_hero.frag");
 /// The wash with its photograph dissolved into it (`draw_art_wash`): dithered, because the wash it
 /// carries always dithers, over `vs_ambient.vert`'s field mesh so its colour is the wash's own
 /// per-vertex field.
@@ -569,9 +573,9 @@ static mut AS_SIZE: c_int = 0;
 static mut AS_BAND: c_int = 0;
 static mut AS_COL: c_int = 0;
 static mut AL_DITHER: c_int = 0;
-/// The dithered wash program's ink-ramp uniforms (`u_ink`, `u_inka`) — see [`draw_ambient_inked`].
+/// The dithered wash program's ink-ramp uniforms (`u_ink`, `u_sc`) — see [`draw_ambient_inked`].
 static mut AL_INK: c_int = -1;
-static mut AL_INKA: c_int = -1;
+static mut AL_SC: c_int = -1;
 /// The ambient field's PLAIN program (`FS_AMBIENT_PLAIN`) — the hero scrim's (`draw_grad4`), never
 /// the wash's — and its uniforms; 0 when the link failed, in which case `APROG` serves the scrim
 /// with `u_dither` at 0.
@@ -731,24 +735,19 @@ struct PlainUniforms {
 /// draws go here is [`plain_texture_program`]. [`IPROG`] remains the fallback — the same picture,
 /// drawn by the larger program — if this fails to link.
 static mut PLAIN_IMAGE: Option<(c_uint, PlainUniforms)> = None;
-// ---- hero-ground program: the backdrop art with both scrim fields folded into it (fs_hero.frag).
-// Its own program because it is the SAME quad the art already draws, only carrying two more
-// closed-form fields — nothing else in the app wants them, and the card composite must not pay for
-// them. Off unless `ui::widgets::hero_ground` is armed; `HPROG == 0` falls the caller back to the
-// four-quad path, which is the shipped picture.
-static mut HPROG: c_uint = 0;
-/// Has [`init_hero`] already run? The link is LAZY — see that function for why.
-static mut HERO_TRIED: bool = false;
-static mut HL_RECT: c_int = 0;
-static mut HL_SCREEN: c_int = 0;
-static mut HL_TINT: c_int = 0;
-static mut HL_UVRECT: c_int = 0;
-static mut HL_TEX: c_int = 0;
-static mut HL_ORG: c_int = 0;
-static mut HL_INK: c_int = 0;
-static mut HL_RAMP: c_int = 0;
-static mut HL_RAMPA: c_int = 0;
-static mut HL_WEDGE: c_int = 0;
+
+/// The hero's shade as a blended layer ([`draw_shade`], `VS_SHADE` + the plain ambient fragment),
+/// linked at boot: Home and Detail draw it on every hero frame where the shade does not ride the
+/// wash. `None` (a driver that refused it) falls back to tiled [`draw_grad4`] corners.
+static mut SHADE: Option<ShadeProgram> = None;
+
+#[derive(Clone, Copy)]
+struct ShadeProgram {
+    prog: c_uint,
+    rect: c_int,
+    ink: c_int,
+    sc: c_int,
+}
 
 /// The wash-with-art program — see [`draw_art_wash`]. Linked at [`init_image`] beside the image
 /// programs, not lazily: it serves shipped frames (Home's dive, Detail's scroll), and a link on
@@ -765,7 +764,7 @@ struct ArtWashProgram {
     uvrect: c_int,
     tint: c_int,
     ink: c_int,
-    inka: c_int,
+    sc: c_int,
     dither: c_int,
 }
 
@@ -1063,7 +1062,7 @@ pub fn init_gl() {
             AL_BL = glGetUniformLocation(APROG, c"u_abl".as_ptr());
             AL_DITHER = dither_uniforms(APROG);
             AL_INK = glGetUniformLocation(APROG, c"u_ink".as_ptr());
-            AL_INKA = glGetUniformLocation(APROG, c"u_inka".as_ptr());
+            AL_SC = glGetUniformLocation(APROG, c"u_sc[0]".as_ptr());
         }
         bind_dither_tile();
 
@@ -1079,6 +1078,16 @@ pub fn init_gl() {
             PL_BL = glGetUniformLocation(APROG_PLAIN, c"u_abl".as_ptr());
             use_prog(APROG_PLAIN);
             glUniform2f(glGetUniformLocation(APROG_PLAIN, c"u_screen".as_ptr()), SCR_W, SCR_H);
+        }
+
+        SHADE = link_optional_program(VS_SHADE.as_ptr(), FS_AMBIENT_PLAIN.as_ptr()).map(|prog| {
+            let loc = |name: &CStr| glGetUniformLocation(prog, name.as_ptr());
+            use_prog(prog);
+            glUniform2f(loc(c"u_screen"), SCR_W, SCR_H);
+            ShadeProgram { prog, rect: loc(c"u_rect"), ink: loc(c"u_ink"), sc: loc(c"u_sc[0]") }
+        });
+        if std::ptr::addr_of!(SHADE).read().is_none() {
+            log("hero shade prog unavailable; drawing tiled corner gradients");
         }
 
         // Soft-shadow program (own program so the hot FS_SRC pays nothing; mirrors init_image).
@@ -1583,7 +1592,7 @@ fn draw_ambient_impl(
     tr: *const f32,
     br: *const f32,
     bl: *const f32,
-    ink: Option<([f32; 3], [f32; 2])>,
+    ink: Option<([f32; 3], shade::Uniforms)>,
 ) {
     if culled(x, y, w, h) || gate(Class::Ambient, x, y, w, h) {
         return;
@@ -1613,47 +1622,75 @@ fn draw_ambient_impl(
         glUniform4f(l_bl, c3(bl, 0) * dim, c3(bl, 1) * dim, c3(bl, 2) * dim, 1.0);
         if prog == APROG {
             glUniform1f(AL_DITHER, amp);
-            let (ink, inka) = ink.unwrap_or(([0.0; 3], [0.0; 2]));
+            let (ink, field) = ink.unwrap_or(([0.0; 3], shade::NO_SHADE));
             glUniform3f(AL_INK, ink[0], ink[1], ink[2]);
-            glUniform2f(AL_INKA, inka[0], inka[1]);
+            glUniform4fv(AL_SC, 5, field.as_ptr().cast());
         }
         draw_field_mesh();
     }
 }
 
-/// Can the wash carry an ink ramp ([`draw_ambient_inked`])? Only the dithered program has one; if
-/// it failed to link, the plain twin draws the wash and the caller keeps the ramp as its own layer.
+/// Can the wash carry the hero's shade ([`draw_ambient_inked`])? Only the dithered program has it;
+/// if that failed to link, the plain twin draws the wash and the caller draws the shade as its own
+/// layer ([`draw_shade`]).
 #[inline]
 pub fn wash_ink_ok() -> bool {
     // SAFETY: written once at init on the render thread, read on the render thread.
     unsafe { APROG != 0 }
 }
 
-/// [`draw_ambient`] with a vertical INK RAMP laid over the field in the same pass: `ink` (rgb) at an
-/// alpha running linearly from `inka[0]` at the rect's top edge to `inka[1]` at its bottom — the
-/// screen's atmospheric scrim, cut by the caller at its knees so each rect is one straight segment.
-/// The same picture as the wash and then a full-width `draw_rect` of `ink` from `inka[0]` to
-/// `inka[1]` over it, which is the pair it replaces (`AmbientWash::draw_ground`).
+/// [`draw_ambient`] with the hero's SHADE laid over the field in the same pass: `ink` (rgb) at
+/// [`shade::field_alpha`] of `field` — the same picture as the wash and then [`draw_shade`] over
+/// it, which is the pair it replaces (`AmbientWash::draw_ground`).
 ///
-/// **Free where it lands.** The ramp is evaluated per VERTEX, into the one colour the fragment
+/// **Free where it lands.** The shade is evaluated per VERTEX, into the one colour the fragment
 /// already reads, so the fragment does exactly what the plain wash does; a full-width blended
-/// rect over the same pixels was a pass of its own, and on Home's snap dive the ramp's two
-/// passes were most of what still carried the frame over budget once the art had joined the wash
-/// (`draw_art_wash`). Callers must check [`wash_ink_ok`] first — without the dithered program
-/// there is no ramp to carry, and this draws the wash alone.
-#[allow(clippy::too_many_arguments)]
+/// layer over the same pixels is a pass of its own, and on Home's snap dive the ramp that came
+/// before the shade was most of what still carried the frame over budget once the art had joined
+/// the wash (`draw_art_wash`). `rect` must be one of the shade's cells
+/// ([`shade::Vignette::cells`]), and callers must check [`wash_ink_ok`] first.
 pub fn draw_ambient_inked(
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    dim: f32,
+    rect: Rect,
     corners: [*const f32; 4],
     ink: [f32; 3],
-    inka: [f32; 2],
+    field: shade::Uniforms,
 ) {
     let [tl, tr, br, bl] = corners;
-    draw_ambient_impl(x, y, w, h, dim, tl, tr, br, bl, Some((ink, inka)));
+    draw_ambient_impl(rect.x, rect.y, rect.w, rect.h, 1.0, tl, tr, br, bl, Some((ink, field)));
+}
+
+/// **The hero's shade as a blended layer** over whatever is drawn: the field mesh over `rect` (one
+/// of [`shade::Vignette::cells`]), its colour `ink` at [`shade::field_alpha`] of `field` per vertex,
+/// through the plain ambient fragment (`GL_SRC_ALPHA` blending, like [`draw_grad4`]). If the program
+/// failed to link, a 4x4 tiling of [`draw_grad4`] corners sampled from the same field stands in —
+/// coarser, but the copy keeps its ground.
+pub fn draw_shade(rect: Rect, ink: [f32; 3], field: &shade::Uniforms) {
+    let Rect { x, y, w, h } = rect;
+    if culled(x, y, w, h) {
+        return;
+    }
+    // SAFETY: the program and mesh belong to the render thread.
+    if let Some(g) = unsafe { std::ptr::addr_of!(SHADE).read() } {
+        if gate(Class::Grad, x, y, w, h) {
+            return;
+        }
+        unsafe {
+            use_prog(g.prog);
+            glUniform4f(g.rect, x, y, w, h);
+            glUniform3f(g.ink, ink[0], ink[1], ink[2]);
+            glUniform4fv(g.sc, 5, field.as_ptr().cast());
+            draw_field_mesh();
+        }
+        return;
+    }
+
+    // Keep the legibility ground even if this driver rejects the shade program.
+    for cell in shade::tiles(rect, 4) {
+        let Rect { x, y, w, h } = cell;
+        let color = |x, y| [ink[0], ink[1], ink[2], shade::field_alpha(field, x, y)];
+        let [tl, tr, br, bl] = [color(x, y), color(x + w, y), color(x + w, y + h), color(x, y + h)];
+        draw_grad4(x, y, w, h, tl.as_ptr(), tr.as_ptr(), br.as_ptr(), bl.as_ptr());
+    }
 }
 
 /// Issue the field mesh (see [`field_mesh`]) — every four-corner draw goes through this.
@@ -1714,6 +1751,7 @@ pub fn draw_grad4(
         glUniform4fv(l_bl, 1, bl);
         if prog == APROG {
             glUniform1f(AL_DITHER, 0.0);
+            glUniform4fv(AL_SC, 5, shade::NO_SHADE.as_ptr().cast());
         }
         draw_field_mesh();
     }
@@ -2061,7 +2099,7 @@ pub fn init_image() {
                 uvrect: loc(c"u_uvrect"),
                 tint: loc(c"u_tint"),
                 ink: loc(c"u_ink"),
-                inka: loc(c"u_inka"),
+                sc: loc(c"u_sc[0]"),
                 dither,
             }
         });
@@ -2070,116 +2108,6 @@ pub fn init_image() {
         }
 
         use_prog(PROG);
-    }
-}
-
-/// Link the hero-ground program. A failure is not fatal and is not a hole in the picture: the
-/// caller keeps the four-quad path, which is what every build has always drawn.
-///
-/// **LAZY, called from [`draw_hero_ground`]'s first draw rather than from [`init_image`].** This
-/// program serves ONE experiment behind one dev trigger, and `devtriggers` is compiled out of a
-/// release build — so linking it at boot would compile and link a shader that build can never
-/// reach, on every launch, for a path that does not exist in it. Deferring it also means an
-/// ordinary dev boot that never arms the trigger pays nothing either.
-fn init_hero() {
-    unsafe {
-        HERO_TRIED = true;
-        HPROG = match link_program(VS_IMG.as_ptr(), FS_HERO.as_ptr()) {
-            Some(p) => p,
-            None => {
-                log("hero-ground prog link failed — the four-quad hero path stays");
-                return;
-            }
-        };
-        HL_RECT = glGetUniformLocation(HPROG, c"u_trect".as_ptr());
-        HL_SCREEN = glGetUniformLocation(HPROG, c"u_tscreen".as_ptr());
-        HL_TINT = glGetUniformLocation(HPROG, c"u_tint".as_ptr());
-        HL_UVRECT = glGetUniformLocation(HPROG, c"u_uvrect".as_ptr());
-        HL_TEX = glGetUniformLocation(HPROG, c"u_tex".as_ptr());
-        HL_ORG = glGetUniformLocation(HPROG, c"u_org".as_ptr());
-        HL_INK = glGetUniformLocation(HPROG, c"u_ink".as_ptr());
-        HL_RAMP = glGetUniformLocation(HPROG, c"u_ramp".as_ptr());
-        HL_RAMPA = glGetUniformLocation(HPROG, c"u_rampa".as_ptr());
-        HL_WEDGE = glGetUniformLocation(HPROG, c"u_wedge".as_ptr());
-        use_prog(HPROG);
-        glUniform2f(HL_SCREEN, SCR_W, SCR_H);
-        glUniform1i(HL_TEX, 0);
-    }
-}
-
-/// Is the hero-ground program usable? `false` means its link failed and the caller must draw the
-/// art and the scrims the way it always has.
-#[inline]
-pub fn hero_ground_ok() -> bool {
-    // Not `HPROG != 0`: the link has not been attempted until the first draw, so before that the
-    // honest answer is "nothing has refused it yet". A refusal latches through `HERO_TRIED`.
-    unsafe { HPROG != 0 || !HERO_TRIED }
-}
-
-/// Draw the hero ground: the art quad `(x,y,w,h)` with the atmospheric ramp and the corner wedge
-/// evaluated per fragment. `ramp` is `(y0, knee, alpha_at_knee, alpha_at_foot)` and `wedge` is
-/// `(peak, width, feather_top, feather_knee)`, both in authored pixels with the alphas already
-/// carrying the painter's cascade. See `fs_hero.frag` for the composite this replaces.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_hero_ground(
-    tex: c_uint,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    tint: *const f32,
-    ink: *const f32,
-    ramp: [f32; 4],
-    wedge: [f32; 4],
-) {
-    if tex == 0 || culled(x, y, w, h) {
-        return;
-    }
-    // THE LINK IS ATTEMPTED BEFORE THE LEDGER IS TOLD ANYTHING. The caller has already skipped
-    // both `backdrop_art` and the scrim block on the strength of `hero_ground_ok`, which answers
-    // optimistically until the first attempt — so a program that turns out not to link must be
-    // discovered here, not after this quad has been booked as drawn. Booking first left the
-    // ledger carrying an `image` quad that was never submitted, on the one frame where the
-    // picture also lost its hero entirely.
-    unsafe {
-        if !HERO_TRIED {
-            init_hero();
-        }
-        if HPROG == 0 {
-            return;
-        }
-    }
-    if gate(Class::Image, x, y, w, h) {
-        return;
-    }
-    // Reciprocals on the CPU: Midgard has no uniform pre-shader, so a divide written in the
-    // fragment shader is paid on every one of two million fragments (the same fold `draw_tex_impl`
-    // makes for the card composite's `shinv`).
-    let inv = |d: f32| if d.abs() > 0.001 { 1.0 / d } else { 0.0 };
-    unsafe {
-        use_prog(HPROG);
-        glUniform4fv(HL_TINT, 1, tint);
-        glUniform4fv(HL_INK, 1, ink);
-        glUniform4f(HL_UVRECT, 0.0, 0.0, 1.0, 1.0);
-        glUniform2f(HL_ORG, x + w * 0.5, y + h * 0.5);
-        glUniform4f(
-            HL_RAMP,
-            ramp[0],
-            inv(ramp[1] - ramp[0]),
-            ramp[1],
-            inv(SCR_H - ramp[1]),
-        );
-        glUniform2f(HL_RAMPA, ramp[2], ramp[3] - ramp[2]);
-        glUniform4f(
-            HL_WEDGE,
-            wedge[0],
-            inv(wedge[1]),
-            wedge[2],
-            inv(wedge[3] - wedge[2]),
-        );
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glUniform4f(HL_RECT, x, y, w, h);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
 }
 
@@ -2212,8 +2140,8 @@ pub fn art_wash_ok() -> bool {
 /// `corners` are the wash's rgb corners FOR THIS RECT (a sub-rect of a wash takes the field's
 /// values at its own corners — the field is bilinear, so that is exact), already through the
 /// painter's cascade exactly as [`draw_ambient`] takes them; `tint` is the art's, likewise; and
-/// `ink`/`inka` the screen's ramp over both, exactly as [`draw_ambient_inked`] takes it (zero
-/// alphas for none).
+/// `ink`/`field` the hero's shade over both, exactly as [`draw_ambient_inked`] takes it
+/// ([`shade::NO_SHADE`] for none).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_art_wash(
     (x, y, w, h): (f32, f32, f32, f32),
@@ -2223,7 +2151,7 @@ pub fn draw_art_wash(
     uv: [f32; 4],
     tint: *const f32,
     ink: [f32; 3],
-    inka: [f32; 2],
+    field: shade::Uniforms,
 ) {
     // SAFETY: render thread; see `art_wash_ok`.
     let Some(g) = (unsafe { std::ptr::addr_of!(ART_WASH).read() }) else { return };
@@ -2242,7 +2170,7 @@ pub fn draw_art_wash(
         glUniform4f(g.uvrect, uv[0], uv[1], uv[2], uv[3]);
         glUniform4fv(g.tint, 1, tint);
         glUniform3f(g.ink, ink[0], ink[1], ink[2]);
-        glUniform2f(g.inka, inka[0], inka[1]);
+        glUniform4fv(g.sc, 5, field.as_ptr().cast());
         glBindTexture(GL_TEXTURE_2D, tex);
         draw_field_mesh();
     }
@@ -7191,6 +7119,85 @@ mod tests {
         assert!(fs.contains("mix(g, u_ink, v_inka)"), "the ink goes over the art, not under it");
         assert!(fs.contains("c.a * u_tint.a"), "the art's own alpha times the dissolve");
         assert!(fs.contains(", 1.0);"), "one opaque fragment: nothing below it is read");
+    }
+
+    /// **The hero's shade on the field mesh is its closed form to within two codes.** The vertex
+    /// shader evaluates [`shade::field_alpha`] at each vertex and the triangle interpolates
+    /// linearly between them; the vignette is curved, so this bounds what that costs, walking the
+    /// REAL mesh ([`field_mesh`]) over the full panel for the rest and the trailer shapes, cut into
+    /// [`shade::Vignette::cells`] as every caller cuts it (one mesh over the whole panel is ~3
+    /// codes out under the vignette's shoulder, and an uncut curved foot ~11 at its top).
+    #[test]
+    fn the_hero_shade_on_the_field_mesh_is_its_closed_form_within_two_codes() {
+        let (w, h) = (1920.0f32, 1080.0f32);
+        let mut worst = (0.0f32, 0.0, 0.0);
+        // the rest shade, and Detail's trailer shape half-way and all the way in
+        let shades = [
+            shade::Vignette::at_strength(1.0),
+            shade::Vignette::custom(0.38, 0.7, 0.5, 0.4, Some(([20.0 / h, 245.0 / h], 0.3))),
+            shade::Vignette::custom(0.52, 0.86, 1.0, 0.0, Some(([20.0 / h, 245.0 / h], 0.61))),
+        ];
+        for s in shades {
+            let u = s.uniforms([0.0, 0.0, w, h], 1.0);
+            let full = Rect::new(0.0, 0.0, w, h);
+            for cell in s.cells(full, full) {
+                let Rect { x: cx, y: cy, w: cw, h: ch } = cell;
+                let f = |x: f32, y: f32| shade::field_alpha(&u, cx + x * cw, cy + y * ch);
+                for tri in field_mesh().chunks(6) {
+                    let (p0, p1, p2) = ((tri[0], tri[1]), (tri[2], tri[3]), (tri[4], tri[5]));
+                    let (f0, f1, f2) = (f(p0.0, p0.1), f(p1.0, p1.1), f(p2.0, p2.1));
+                    for i in 0..=8 {
+                        for j in 0..=(8 - i) {
+                            let (a, b) = (i as f32 / 8.0, j as f32 / 8.0);
+                            let c = 1.0 - a - b;
+                            let (x, y) = (a * p0.0 + b * p1.0 + c * p2.0, a * p0.1 + b * p1.1 + c * p2.1);
+                            let e = (a * f0 + b * f1 + c * f2 - f(x, y)).abs();
+                            if e > worst.0 {
+                                worst = (e, cx + x * cw, cy + y * ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            worst.0 * 255.0 <= 2.0,
+            "worst deviation {:.3} codes at ({}, {})",
+            worst.0 * 255.0,
+            worst.1,
+            worst.2
+        );
+    }
+
+    /// **The shader's shade is [`shade::field_alpha`], term for term**, and it rides the wash, the
+    /// art wash and its own blended layer — never the plain twin behind `draw_grad4`.
+    #[test]
+    fn the_hero_shade_is_one_vertex_function_on_three_programs() {
+        let vs = shader_code(VS_AMBIENT);
+        for line in [
+            "float v = clamp((px.y - u_sc[0].x) * u_sc[0].y, 0.0, 1.0);",
+            "float bt = clamp((1.0 - v) * u_sc[0].z, 0.0, 1.0);",
+            "float bottom = (1.0 - mix(bt, bt2 * bt2, u_sc[3].z)) * u_sc[0].w;",
+            "float r = length(px - u_sc[1].xy) * u_sc[1].z;",
+            "float top = mix(u_sc[2].z, u_sc[2].w, smoothstep(u_sc[3].x, u_sc[3].y, v));",
+            "float radial = smoothstep(u_sc[2].x, u_sc[2].y, r) * u_sc[1].w * top;",
+            "float band = u_sc[4].z * (1.0 - smoothstep(u_sc[4].x, u_sc[4].y, px.y));",
+            "return clamp(1.0 - (1.0 - bottom) * (1.0 - radial) * (1.0 - band), 0.0, 1.0) * u_sc[4].w;",
+        ] {
+            assert!(vs.contains(line), "vs_ambient.vert lost `{line}`");
+        }
+        assert!(!vs.contains("u_inka"), "the linear ramp is gone: the ink's alpha is the shade");
+        for (name, src) in [("wash", VS_AMBIENT_DITHERED), ("art wash", VS_ART_WASH), ("layer", VS_SHADE)] {
+            let code = shader_code(src);
+            assert!(
+                code.contains("#define NJ_WASH_INK") || code.contains("#define NJ_SHADE"),
+                "{name} carries the shade"
+            );
+        }
+        let layer = shader_code(VS_SHADE);
+        assert!(layer.contains("#define NJ_SHADE") && !layer.contains("#define NJ_DITHER_NC"));
+        assert!(vs.contains("v_col = vec4(u_ink, shade_alpha(px));"), "the layer is one ink at the shade's alpha");
+        assert!(!vs.contains("#define NJ_SHADE"), "the plain twin draws real corner alpha");
     }
 
     /// **The card composite's box test is an exact subset of its SDF early-out.** `fs_img.frag`

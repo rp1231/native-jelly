@@ -1303,24 +1303,26 @@ fn an_over_long_handle_truncates_rather_than_wrapping() {
 }
 
 #[test]
-fn the_meta_lines_bound_keeps_the_run_inside_the_hero_wedge() {
-    use crate::ui::widgets::hero_scrim_a;
-    assert!(
-        hero_scrim_a(HERO_META_R, 1.0) > 0.0,
-        "the line ends where the wedge has already given up"
-    );
-    let wedge_end = (0..=SCR_W as i32)
-        .map(|x| x as f32)
-        .find(|&x| hero_scrim_a(x, 1.0) <= 0.0)
-        .expect("the wedge must end inside the frame");
-    assert!(
-        HERO_META_R <= wedge_end - 0.2 * SCR_W,
-        "the bound ({HERO_META_R}) must stay a fifth of the panel short of the wedge's end ({wedge_end})"
-    );
-    assert!(
-        HERO_META_R > MARGIN_X + HERO_COL_W,
-        "…and past the text column, or the run has nowhere to go"
-    );
+fn home_vignette_fades_in_with_its_backdrops() {
+    let mut screen = HomeScreen::new(EntryId(1), InstanceId(1));
+    let env = screen.env(0.0);
+    let backdrop = &mut screen.backdrop;
+    backdrop.tex = (42, 16.0, 9.0);
+    backdrop.art = Spring::at(0.0);
+    assert!(backdrop.shade(&env).is_none(), "a newly bound texture cannot darken the empty hero");
+
+    let alpha = |b: &Backdrop| b.shade(&env).alpha([0.0, 0.0, SCR_W, SCR_H], MARGIN_X, 680.0);
+    backdrop.art = Spring::at(0.5);
+    let part = alpha(backdrop);
+    backdrop.art = Spring::at(1.0);
+    let full = alpha(backdrop);
+    assert!(part > 0.0 && part < full);
+
+    backdrop.art = Spring::at(0.0);
+    backdrop.outgoing_tex = (7, 16.0, 9.0);
+    backdrop.outgoing_art = Spring::at(0.6);
+    let sliding = alpha(backdrop);
+    assert!(sliding > part && sliding < full, "outgoing artwork holds its shade through the slide");
 }
 
 // Additional phase-8 ownership proofs: real engine movement, stable identity, effects and map.

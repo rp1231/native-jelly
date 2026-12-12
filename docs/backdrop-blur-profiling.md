@@ -477,6 +477,10 @@ submits**. The card composites everyone assumes are the expensive part are 5%.
 
 ### The experiment: fold the hero's whole ground into one pass
 
+> **Removed.** The wedge and ramp this folded were replaced by the hero's vignette
+> (`nj_gfx::gfx::shade`), which rides the wash's own pass per vertex; `fs_hero.frag`, its program
+> and the `heroground` trigger went with them. The measurements below are the record.
+
 `/tmp/nativejelly-heroground` (`ui::widgets::hero_ground` + `shaders/fs_hero.frag`) draws the
 photograph and BOTH scrim fields in **one** quad instead of the art plus four blended gradient
 quads over it. Both fields are closed forms of the authored pixel position — `home::base_scrim_a`

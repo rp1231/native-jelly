@@ -1141,36 +1141,45 @@ impl Painter {
             self.c(theme::with_a(theme::CARD_SHADOW, sa)), band, self.c(scrim), f, dy,
         )
     }
-    /// THE HERO GROUND IN ONE PASS: the backdrop art with both scrim fields evaluated on it,
-    /// instead of the art and then four blended gradient quads over the same 2.78M fragments.
-    /// [`crate::ui::widgets::hero_ground`] is the component — reach for that, not for this — and
-    /// `fs_hero.frag` carries the algebra that makes it the same picture rather than a cheaper one.
-    ///
-    /// `ramp` is `(y0, knee, alpha_at_knee, alpha_at_foot)` and `wedge` is
-    /// `(peak, width, feather_top, feather_knee)`, both in authored pixels. The two fields' alphas
-    /// take the cascade here, exactly as the layers they replace took it through [`Self::c`] — the
-    /// composite is not linear in them, so folding it anywhere else would quietly change the mix.
-    pub fn hero_ground(self, tex: u32, r: Rect, art_a: f32, ramp: [f32; 4], wedge: [f32; 4]) {
-        if self.declare(r, 15, |data| {
+    /// **The hero's shade as a blended layer** over whatever is already drawn on `panel` (the art,
+    /// and the wash under it): [`nj_gfx::gfx::shade`]'s field in [`theme::SCRIM_BLACK_INK`], cut
+    /// into [`Vignette::cells`](nj_gfx::gfx::shade::Vignette::cells). The field is evaluated over
+    /// `panel` as this painter places it, so a sliding or zoomed page carries its shade; the
+    /// painter's alpha scales the whole field and its rgb gain the ink. Where the wash is drawn,
+    /// [`AmbientWash::draw_ground`](crate::ui::widgets::AmbientWash::draw_ground) carries the shade
+    /// in its own pass instead, and this is not called.
+    pub(crate) fn vignette(self, panel: Rect, shade: nj_gfx::gfx::shade::Vignette) {
+        if shade.is_none() {
+            return;
+        }
+        let uniforms = self.shade_uniforms(panel, shade);
+        if self.declare(panel, 15, |data| {
             use frame::backdrop::Value;
-            tex.record(data);
-            nj_gfx::gfx::tex_ledger::revision(tex).record(data);
-            art_a.record(data);
-            ramp.record(data);
-            wedge.record(data);
+            for values in uniforms {
+                values.record(data);
+            }
         }) { return; }
         if self.records() { return; }
-        let tint = self.c(theme::with_a(theme::TINT_WHITE, art_a));
-        let ink = self.c(theme::scrim(1.0));
-        let m = self.place(r);
-        nj_gfx::gfx::draw_hero_ground(
-            tex,
-            m.x, m.y, m.w, m.h,
-            tint.as_ptr(),
-            ink.as_ptr(),
-            [ramp[0], ramp[1], ramp[2] * self.a, ramp[3] * self.a],
-            [wedge[0] * self.a, wedge[1], wedge[2], wedge[3]],
-        );
+        let ink = self.shade_ink();
+        for cell in shade.cells(panel, panel) {
+            nj_gfx::gfx::draw_shade(self.place(cell), ink, &uniforms);
+        }
+    }
+
+    /// The shade's ink through the cascade's rgb gain (its alpha is the field's).
+    fn shade_ink(self) -> [f32; 3] {
+        let c = self.c(theme::scrim_black(1.0));
+        [c[0], c[1], c[2]]
+    }
+
+    /// The shade's uniforms for `panel` as this painter places it, at the painter's alpha.
+    fn shade_uniforms(
+        self,
+        panel: Rect,
+        shade: nj_gfx::gfx::shade::Vignette,
+    ) -> nj_gfx::gfx::shade::Uniforms {
+        let Rect { x, y, w, h } = self.place(panel);
+        shade.uniforms([x, y, w, h], self.a)
     }
     /// Bilinear 4-corner gradient. The written pixels stay OPAQUE — this primitive REPLACES what is
     /// under it (see [`AmbientWash`](crate::ui::widgets::AmbientWash)) — but it is no longer blind
@@ -1214,8 +1223,10 @@ impl Painter {
     ///
     /// [`AmbientWash::draw_ground`]: crate::ui::widgets::AmbientWash::draw_ground
     ///
-    /// `ink` is the screen's ramp over both, exactly as [`ambient_inked`](Self::ambient_inked) takes
-    /// it (zero alphas for none).
+    /// `shade` is the hero's shade over both, evaluated over `panel` exactly as
+    /// [`ambient_inked`](Self::ambient_inked) takes it ([`Vignette::NONE`] for none).
+    ///
+    /// [`Vignette::NONE`]: nj_gfx::gfx::shade::Vignette::NONE
     #[allow(clippy::too_many_arguments)]
     pub fn ambient_art(
         self,
@@ -1225,8 +1236,10 @@ impl Painter {
         art: Rect,
         uv: [f32; 4],
         tint: [f32; 4],
-        ink: ([f32; 4], [f32; 2]),
+        panel: Rect,
+        shade: nj_gfx::gfx::shade::Vignette,
     ) {
+        let field = self.shade_uniforms(panel, shade);
         if self.declare(r, 22, |data| {
             use frame::backdrop::Value;
             k.record(data);
@@ -1236,12 +1249,12 @@ impl Painter {
             [am.x, am.y, am.w, am.h].record(data);
             uv.record(data);
             tint.record(data);
-            ink.0.record(data);
-            ink.1.record(data);
+            for values in field {
+                values.record(data);
+            }
         }) { return; }
         if self.records() { return; }
         let t = self.c(tint);
-        let (ink, inka) = self.ink(ink);
         let (m, am) = (self.place(r), self.place(art));
         nj_gfx::gfx::draw_art_wash(
             (m.x, m.y, m.w, m.h),
@@ -1250,40 +1263,41 @@ impl Painter {
             (am.x, am.y, am.w, am.h),
             uv,
             t.as_ptr(),
-            ink,
-            inka,
+            self.shade_ink(),
+            field,
         );
     }
-    /// [`ambient`](Self::ambient) over `r` with a vertical INK RAMP in the same pass: `ink.0`'s rgb at
-    /// an alpha running linearly from `ink.1[0]` at `r`'s top to `ink.1[1]` at its bottom — the same
-    /// picture as `ambient(r, 1.0, k)` then a full-width `rect` of that ink over it, and the pair it
-    /// replaces. Callers must check `gfx::wash_ink_ok` ([`AmbientWash::draw_ground`] does).
+    /// [`ambient`](Self::ambient) over `r` with the hero's SHADE laid over it in the same pass:
+    /// [`nj_gfx::gfx::shade`]'s field over `panel`, in [`theme::SCRIM_BLACK_INK`] — the same picture
+    /// as `ambient(r, 1.0, k)` and then [`vignette`](Self::vignette) over it, without the second
+    /// full-width blended pass. `r` must be one of the shade's
+    /// [`cells`](nj_gfx::gfx::shade::Vignette::cells) (the mesh is within two codes of the field only
+    /// there), and callers must check `gfx::wash_ink_ok` ([`AmbientWash::draw_ground`] does both).
     ///
     /// [`AmbientWash::draw_ground`]: crate::ui::widgets::AmbientWash::draw_ground
-    pub fn ambient_inked(self, r: Rect, k: [[f32; 3]; 4], ink: ([f32; 4], [f32; 2])) {
+    pub(crate) fn ambient_inked(
+        self,
+        r: Rect,
+        k: [[f32; 3]; 4],
+        panel: Rect,
+        shade: nj_gfx::gfx::shade::Vignette,
+    ) {
+        let field = self.shade_uniforms(panel, shade);
         if self.declare(r, 23, |data| {
             use frame::backdrop::Value;
             k.record(data);
-            ink.0.record(data);
-            ink.1.record(data);
+            for values in field {
+                values.record(data);
+            }
         }) { return; }
         if self.records() { return; }
         let k = self.wash_corners(k);
-        let (ink, inka) = self.ink(ink);
-        let m = self.place(r);
         nj_gfx::gfx::draw_ambient_inked(
-            m.x, m.y, m.w, m.h,
-            1.0,
+            self.place(r),
             [k[0].as_ptr(), k[1].as_ptr(), k[2].as_ptr(), k[3].as_ptr()],
-            ink,
-            inka,
+            self.shade_ink(),
+            field,
         );
-    }
-    /// An ink ramp through the cascade, exactly as the `rect` it stands in for took its two stops
-    /// through [`Self::c`]: rgb by the gain, both alphas by the painter's alpha.
-    fn ink(self, (ink, a): ([f32; 4], [f32; 2])) -> ([f32; 3], [f32; 2]) {
-        let c = self.c(ink);
-        ([c[0], c[1], c[2]], [a[0] * self.a, a[1] * self.a])
     }
     /// A wash's corners through the cascade — [`ambient`](Self::ambient)'s rule, which
     /// [`ambient_art`](Self::ambient_art) must apply identically: the wash stays OPAQUE, so an alpha
@@ -1305,7 +1319,7 @@ impl Painter {
     ///
     /// It is the only two-dimensional gradient the renderer has ([`rect`](Self::rect)'s is vertical
     /// only), which is why a corner-weighted scrim over a hero backdrop goes through here rather
-    /// than through N abutting strips — see `widgets::hero_scrim`. Straight (non-premultiplied) rgba
+    /// than through abutting strips. Straight (non-premultiplied) rgba
     /// interpolates exactly only when the corners share an rgb, so give it ONE ink at four alphas,
     /// not four hues.
     pub fn grad4(self, r: Rect, k: [[f32; 4]; 4]) {

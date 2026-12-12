@@ -1,5 +1,5 @@
 //! Shared detail hero geometry, also used by the contrast and safe-area audits.
-use super::{consts::{MARGIN_X, MARGIN_Y, SCR_H}, theme, widgets};
+use super::{consts::{MARGIN_X, MARGIN_Y}, theme, widgets};
 #[cfg(test)]
 use super::{consts::SCR_W, Rect};
 
@@ -8,16 +8,15 @@ pub(crate) const TITLE_BOTTOM: f32 = 566.0;
 pub(crate) const PEOPLE_W: f32 = 560.0;
 pub(crate) const PEOPLE_LEAD: f32 = 32.0;
 pub(crate) const PEOPLE_MAX_LINES: usize = 4;
-pub(crate) const PEOPLE_INK: [f32; 4] = theme::TEXT_SECONDARY;
-/// The facts row's ink, and the second time this trade has been made: at `TEXT_TERTIARY`
-/// (L=0.317) the row needed α≈0.79 of scrim for 4.5:1 — an essentially black hero corner — so
-/// `widgets_hero_scrim_tests` carried it at a lowered 2.6 floor and wrote the ink step down as
-/// deferred. Tightening the hero rhythm is what came due: every rung the row moves up sits in
-/// less of the atmospheric ramp (it is linear in `y`), and the two named rungs the owner asked
-/// for cost 0.16 of contrast, which no scrim retune buys back cheaply — the ramp's own
-/// measurement says it is 97% of the drop, and steepening it darkens the artwork the hero exists
-/// to show. One ink step costs nothing on screen and takes the row to the ordinary 3.0 floor,
-/// exactly as [`PEOPLE_INK`] did for the people column.
+/// The people column's ink: `TEXT_PRIMARY`, up from `TEXT_SECONDARY`, and the third time this trade has
+/// been made (the facts row's [`FACTS_INK`] was the second). The column is right-aligned on the
+/// panel's right, where the hero's vignette (`nj_gfx::gfx::shade`) leaves the picture airy: its
+/// bottom line gets ~0.46 of shade, which held `TEXT_SECONDARY` to 2.5:1 over bright art against
+/// the 3:1 floor `widgets_hero_scrim_tests` grades (`TEXT_READING` held 2.3:1 over blown white,
+/// under its 2.5). An ink step costs nothing; darkening that corner would cost the look itself.
+pub(crate) const PEOPLE_INK: [f32; 4] = theme::TEXT_PRIMARY;
+/// The facts row's ink: `TEXT_SECONDARY` rather than `TEXT_TERTIARY`, which at L=0.317 needed an
+/// essentially black hero corner to reach the 3:1 floor the hero's copy is graded on.
 pub(crate) const FACTS_INK: [f32; 4] = theme::TEXT_SECONDARY;
 pub(crate) const COMPACT_TITLE_BOT: f32 = MARGIN_Y + theme::logo::COMPACT_H_MAX;
 pub(crate) const TOP_MARGIN: f32 = COMPACT_TITLE_BOT + 26.0;
@@ -105,11 +104,6 @@ pub(crate) fn hero_chain(
 
 pub(crate) fn people_top(btn_y: f32, lines: usize) -> f32 {
     btn_y + widgets::StatusOverlay::CTRL_H - lines as f32 * PEOPLE_LEAD
-}
-
-pub(crate) fn base_scrim_a(y: f32, hero_vis: f32) -> f32 {
-    0.95 * hero_vis.clamp(0.0, 1.0)
-        * ((y - widgets::HERO_BASE_SCRIM_Y0).max(0.0) / (SCR_H - widgets::HERO_BASE_SCRIM_Y0)).min(1.0)
 }
 
 #[cfg(test)]
@@ -259,13 +253,6 @@ mod tests {
         assert!(to_action < theme::space::XL);
     }
 
-    #[test]
-    fn base_scrim_preserves_the_legacy_foot_and_clamps_inputs() {
-        assert_eq!(base_scrim_a(0.0, 1.0), 0.0);
-        assert_eq!(base_scrim_a(SCR_H, 1.0), 0.95);
-        assert_eq!(base_scrim_a(SCR_H + 100.0, 2.0), 0.95);
-        assert_eq!(base_scrim_a(SCR_H, -1.0), 0.0);
-    }
 
     #[test]
     fn overscan_rects_keep_the_legacy_detail_regions() {

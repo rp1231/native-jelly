@@ -303,15 +303,6 @@ pub(crate) fn arm_cardsplit() {
 }
 
 
-/// `/tmp/nativejelly-heroground` — the one-pass hero ground A/B.
-pub(crate) fn arm_heroground() {
-    if nj_base::devtrig::flag("heroground") {
-        crate::ui::widgets::set_hero_ground(true);
-        #[cfg(feature = "devtriggers")]
-        nj_base::eventlog::log("hero: one-pass ground ENABLED by /tmp/nativejelly-heroground");
-    }
-}
-
 /// `/tmp/nativejelly-profile` / `/tmp/nativejelly-hwcnt` — the two GPU-time profilers. Both present
 /// is refused; either alone arms its mode.
 ///

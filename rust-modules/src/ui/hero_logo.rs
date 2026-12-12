@@ -15,10 +15,10 @@
 //! [`band_h`] — a CONSTANT, the rung's floor — never the drawn height. A taller logo spills UPWARD
 //! out of the band as pure paint. That is what keeps a bottom-anchored hero column from lurching the
 //! moment a texture lands, and what keeps two items with different logo aspects level through a hero
-//! flip. It also means a hero logo now paints ABOVE the hero scrim's knee
-//! (`widgets::HERO_SCRIM_KNEE`) — up to y≈260 on home — where the wedge is still feathering in; the
-//! clearance that matters there is the top chrome's (`widgets::TOP_BAR_BOTTOM`), asserted in
-//! `home.rs`'s `the_home_hero_logo_never_reaches_the_top_bar`.
+//! flip. It also means a hero logo paints above the copy the hero's shade is graded for — up to
+//! y≈260 on home, where the vignette (`nj_gfx::gfx::shade`) is lighter; the clearance that matters
+//! there is the top chrome's (`widgets::TOP_BAR_BOTTOM`), asserted in `home.rs`'s
+//! `the_home_hero_logo_never_reaches_the_top_bar`.
 //!
 //! There is deliberately no fade-in behind the text→logo swap: `ui::tex::logo_src` answers `None`
 //! both while the fetch is pending AND when the item simply has no clearLogo, so a cross-fade would
