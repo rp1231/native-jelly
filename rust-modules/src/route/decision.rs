@@ -5755,6 +5755,17 @@ pub(crate) fn forced_direct_play(ps: &PlaybackSession) -> bool {
     ps.direct_play_mode == DirectPlayMode::Forced
 }
 
+/// Direct Play is set to **Disabled** for this session: every rung asks the server to convert.
+pub(crate) fn direct_play_disabled(ps: &PlaybackSession) -> bool {
+    ps.direct_play_mode == DirectPlayMode::Disabled
+}
+
+/// The session's frozen Direct Play mode, as a resolve under `mode` would have left it.
+#[cfg(test)]
+pub(crate) fn set_direct_play_mode_for_test(ps: &mut PlaybackSession, mode: DirectPlayMode) {
+    ps.direct_play_mode = mode;
+}
+
 pub(crate) fn audio_track_direct_plays(ps: &PlaybackSession, codec: &str, channels: i64) -> bool {
     audio_direct_plays_with(&attempt_caps(ps), ps.direct_play_mode, codec, channels)
 }

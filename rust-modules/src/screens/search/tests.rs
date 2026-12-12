@@ -195,6 +195,34 @@ fn remembering(tag: &str, terms: &[&str]) -> crate::catalog::session::TempSessio
     session
 }
 
+#[test]
+fn failed_search_can_run_the_same_query_again() {
+    let _guard = nj_base::testlock::serial();
+    crate::catalog::reset_servers_for_test();
+    let mut fixture = Fixture::new();
+    fixture.query("wallace");
+    assert!(fixture.store.pump(1.0));
+    fixture.capture();
+    assert_eq!(fixture.store.state(), crate::search::State::Failed);
+
+    let mut screen = fixture.screen();
+    let mut engine = seated(&screen, &fixture);
+    let field = engine.current(OWNER);
+    let retry = step_dir(&mut screen, &fixture, &mut engine, Dir::Down);
+    assert_ne!(retry, field, "Down lands on the failed search's action");
+    let (_, effects, _) = deliver(&mut screen, &fixture, retry, ScreenEvent::Activate(retry.unwrap().elem));
+    let command = effects.into_iter().find_map(|effect| match effect.fx {
+        Fx::App(AppFx::Store(StoreId::Search, StoreCmd::Search(command))) => Some(command),
+        _ => None,
+    }).expect("activating the failed search's action submits a store command");
+    let generation = fixture.store.query_gen();
+    assert!(fixture.store.run(command.clone()));
+    assert_eq!(fixture.store.query(), "wallace");
+    assert_eq!(fixture.store.state(), crate::search::State::Searching);
+    assert_ne!(fixture.store.query_gen(), generation);
+    assert!(!fixture.store.run(command), "a second press cannot restart a pending query");
+}
+
 // ---- the ▼ handoff: focus only enters a region that is drawn ---------------------------------
 
 /// Legacy `the_handoff_answers_only_with_regions_that_are_drawn` and

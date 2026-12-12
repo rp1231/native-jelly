@@ -776,20 +776,27 @@ fn set_query_with_directory(
     let restart = old.trim() != q.trim();
     state.query = Some(Arc::from(q));
     if restart {
-        // A new query invalidates the old answer immediately. Leaving the previous shelves up
-        // while the next lands would show results for a string that is no longer on screen.
-        match directory {
-            Some(directory) => supersede_from_directory(state, adapter, directory),
-            None => supersede(state, adapter),
-        }
-        state.shelves = None;
-        state.state = if real_query { State::Searching } else { State::Idle };
-        // …and the debounce restarts with it: the fetch is owed to the LAST keystroke, not to
-        // the first one of the burst.
-        state.settle_us = 0;
-        state.armed = real_query;
+        restart_query(state, adapter, directory, real_query);
     }
     nj_machine::idle::invalidate();
+}
+
+/// Clear the old answer and all source retry backoffs. The next fetch belongs to a
+/// fresh generation, whether a keystroke or an explicit retry started it.
+fn restart_query(
+    state: &mut SearchState,
+    adapter: &Arc<SearchAdapter>,
+    directory: Option<crate::stores::browse::DirectoryView<'_>>,
+    real_query: bool,
+) {
+    match directory {
+        Some(directory) => supersede_from_directory(state, adapter, directory),
+        None => supersede(state, adapter),
+    }
+    state.shelves = None;
+    state.state = if real_query { State::Searching } else { State::Idle };
+    state.settle_us = 0;
+    state.armed = real_query;
 }
 
 /// Flip `(sid, rk)`'s watched state in the result set — the optimistic half of a view-state write,
@@ -1453,6 +1460,17 @@ fn run_with_optional_directory(
                 Some(directory) => set_query_from_directory(state, adapter, &query, directory),
                 None => set_query(state, adapter, &query),
             }
+            true
+        }
+        SearchCmd::Retry { profile_generation, query_gen } => {
+            if profile_generation != crate::catalog::session::current_gen()
+                || query_gen != state.query_gen()
+                || state.state != State::Failed
+            {
+                return false;
+            }
+            restart_query(state, adapter, directory, true);
+            nj_machine::idle::invalidate();
             true
         }
         SearchCmd::RememberRecent { profile_generation, term } => {
