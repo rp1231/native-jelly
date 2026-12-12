@@ -1,5 +1,13 @@
 # Detail-hero trailer UX: faster autoplay, a shrinking logo, and a full-trailer mode
 
+**SUPERSEDED IN PART (2026-12): the hero's wedge and bottom ramp are gone.** `widgets::hero_scrim`,
+`hero_scrim_a` and `detail_layout::base_scrim_a`, which this document cites with line numbers,
+were replaced by a black vignette (`nj_gfx::gfx::shade`, evaluated per vertex in
+`vs_ambient.vert`); Detail builds it with `landing_hero::detail_shade(visible, field, base,
+logo_progress)`, whose `field` is the preview field and whose `base` is `preview_base_scrim`.
+The legibility contract is `widgets_hero_scrim_tests`. Read those names below as the record of
+the code this plan was written against.
+
 **SUPERSEDED IN PART (2026-09-17): full-trailer mode now draws trailer CONTROLS, and the action
 row is gone.** Everything below about dwell, the logo shrink, the synopsis and the collapse keys
 still stands. What no longer holds, wherever this document says it (§2.4, the state diagram and
@@ -58,7 +66,9 @@ landing_hero.rs, detail_layout.rs}}`), `cargo test --lib` (default + `hostsim`) 
   `preview_tick` full-state-table test and the dwell-trigger test from §5's "test-review
   correction" — same root cause (both need a live `view()`), noted here rather than silently
   dropped.
-- **§5 device-only items (fps scene, real dwell pass, `hero_scrim_a` anchor-table row,
+- **§5 device-only items (fps scene, real dwell pass, the synopsis-over-video legibility row —
+  then `hero_scrim_a`'s anchor table, now graded on the host by
+  `widgets_hero_scrim_tests::the_hero_text_reads_over_bright_artwork` (§2.3),
   `PROMOTED_FIELD`/`K_SCALE` tuning): not done** — no TV access in this pass. Tracked in
   `TODOS.md`.
 - **T9 (budget-exhaustion observability): no code needed** — `Machine::picture()`'s existing
@@ -411,9 +421,15 @@ the title survives, and titles get the full clearLogo/fallback+shadow treatment 
 over an arbitrary, unknown, moving frame than a big display-weight title is. Two concrete
 follow-ups this plan is not allowed to skip:
 
-1. **`widgets::hero_scrim_a`'s anchor table is a graded contract** (`ui/CLAUDE.md`'s `widgets.rs`
+1. **The hero shade's legibility table is a graded contract** (`ui/CLAUDE.md`'s `widgets.rs`
    row, `DESIGN.md:68-71`) and currently has no row for "synopsis text over a bound video plane at
-   `field=1.35`". **Scope decision (eng review): this row is a fast-follow verification task, not a
+   `field=1.35`". *(2026-12: that table was `widgets::hero_scrim_a`'s anchor table when this was
+   written; the wedge it graded is gone. The shade is now the black vignette in
+   `nj_gfx::gfx::shade`, built for Detail by `landing_hero::detail_shade`, and the table is
+   `widgets_hero_scrim_tests::the_hero_text_reads_over_bright_artwork`, which now carries the
+   row: the preview synopsis and the compact logo graded under `detail_shade(1.0, PREVIEW_FIELD,
+   1.0, 1.0)` at 3:1 / 2.5:1 on the host. The device pass against real footage is still open.)*
+   **Scope decision (eng review): this row is a fast-follow verification task, not a
    blocker for this PR** — it needs a real device and real trailer content to mean anything (a host
    test can assert the arithmetic is internally consistent, but "is `field=1.35` actually enough
    contrast against real footage" is not a question a desk review or a host test can answer; see
@@ -668,7 +684,9 @@ gate for anything that moves pixels)**
 
 **Fast-follow (device-only, explicitly NOT blocking this PR — Step 0 scope decision)**
 
-- Add `hero_scrim_a`'s new synopsis-over-video anchor-table row (§2.3) and grade it, plus tune
+- Add the synopsis-over-video legibility row (§2.3) and grade it — *on the host this is done:
+  `widgets_hero_scrim_tests::the_hero_text_reads_over_bright_artwork` grades the preview synopsis
+  through `landing_hero::detail_shade`; the real-footage capture remains* — plus tune
   `PROMOTED_FIELD` (§2.4c), against real trailer content on a real device. Both need a TV and real
   footage to mean anything — a host test can only assert the arithmetic is internally consistent,
   not that it reads as legible against unknown video — so gating the code on this session happening
@@ -687,7 +705,7 @@ gate for anything that moves pixels)**
 | `rust-modules/src/ui/consts.rs` | new `K_PREVIEW_LOGO` spring rate |
 | `rust-modules/src/screens/detail/hero.rs` | new `hero::visible_ctls` (full-trailer control filter), its host tests |
 | `rust-modules/src/screens/detail/mod.rs` | new `preview_logo` (Spring), `preview_synopsis`, `preview_field` fields; `preview_tick` target logic for all three plus the split `prose`/`synopsis` targets; `draw_hero`/`draw_backdrop`/`draw_buttons` reading them; new DOWN key arm; focus-collapse wiring through `reconcile`; all associated host tests |
-| `rust-modules/src/ui/widgets.rs` (`hero_scrim_a`'s test module, wherever the anchor table lives — see `ui/CLAUDE.md`'s `widgets.rs` row) | new anchor-table row for synopsis-over-bound-video legibility (§2.3) |
+| `rust-modules/src/ui/widgets_hero_scrim_tests.rs` (the hero shade's legibility table, `the_hero_text_reads_over_bright_artwork`) | new row for synopsis-over-bound-video legibility (§2.3) — present since the vignette |
 
 ## 7. Explicitly out of scope
 
@@ -718,7 +736,7 @@ gate for anything that moves pixels)**
 | Dimension | Original request | This plan | What closed the gap |
 |---|---|---|---|
 | Interaction completeness | 3/10 — 4 bullets, no state model, no exit-key symmetry (BACK only, no DOWN), no focus behavior for controls that disappear | 9/10 | Full 4-state table (§2), DOWN added for symmetry (§2.5), focus-collapse mechanism named down to which existing primitive (`reconcile`) it must route through (§2.4b) |
-| Legibility / accessibility | 2/10 — "keep the synopsis" with no acknowledgment that video has no legibility guarantee, per this project's own DESIGN.md | 8/10 | Named the exact contract (`hero_scrim_a`'s anchor table) that must gain a row before this ships, and split synopsis from the rest of the meta as its own alpha channel rather than silently making the existing `prose` cutoff optional |
+| Legibility / accessibility | 2/10 — "keep the synopsis" with no acknowledgment that video has no legibility guarantee, per this project's own DESIGN.md | 8/10 | Named the exact contract (the hero shade's legibility table, then `hero_scrim_a`'s anchor table and now `widgets_hero_scrim_tests::the_hero_text_reads_over_bright_artwork`) that must gain a row before this ships, and split synopsis from the rest of the meta as its own alpha channel rather than silently making the existing `prose` cutoff optional |
 | Motion design | 4/10 — "smooth animation" with no rate, no integrator named, no idle-gate wiring | 8/10 | Named a critically-damped `Spring` (not the linear `ease()` already in the file) with its own `K_*` constant, and an explicit `ui::idle::note_spring` wiring requirement with the exact prior incidents (`Xfade`, `Spinner`) this class of bug has already caused in this codebase |
 | System-level risk awareness | 1/10 — dwell reduction treated as a pure timing tweak | 7/10 | Named the `CYCLE_BUDGET` 14-Loads-per-process ceiling as a real consequence of a faster dwell, quantified why it is not a tunable, and scoped a real-device empirical check into the verification plan instead of a source-only argument |
 | Visual hierarchy across states | 2/10 — logo and synopsis specified, action row and scrim never mentioned | 8/10 (button-row and scrim behavior settled via decision; residual 2 points are the `PROMOTED_FIELD`/`K_PREVIEW_LOGO` numeric tuning, explicitly deferred to a device pass rather than guessed) | The three-question decision pass surfaced two undecided states (button row during background autoplay; the darkening layer in full mode) that the original 4 bullets did not address at all |
@@ -766,10 +784,12 @@ in §2.2/§2.4(c) with the device pass that must set them.
   device `fps:`-scene pass, not a desk decision.
 - Exact numeric value of `landing_hero::PROMOTED_FIELD` (recommended starting point 0.4, per
   §2.4c) — needs a device capture against real trailer content, not a desk decision.
-- Whether `hero_scrim_a`'s anchor table can hold a synopsis-weight (`LABEL` 26) text block at
+- Whether the hero shade can hold a synopsis-weight (`LABEL` 26) text block at
   `field=1.35` at all, or whether background-autoplay needs its own, higher field constant separate
-  from `PREVIEW_FIELD` (§2.3) — needs the anchor-table test to actually be written and run before
-  this is known either way.
+  from `PREVIEW_FIELD` (§2.3). *(2026-12: answered on the host — the vignette's trailer shape,
+  `landing_hero::detail_shade` at `PREVIEW_FIELD`, holds the preview synopsis at 3:1 / 2.5:1 in
+  `widgets_hero_scrim_tests::the_hero_text_reads_over_bright_artwork`; real footage is the open
+  half.)*
 
 ---
 

@@ -389,7 +389,8 @@ rougher, because the Kawase tap offsets scale with the source while the bilinear
 ## Part 5 — the other 88.6%: what the MAIN UI submits, and why removing 37% of it bought 0.8%
 
 > **The instruments this part describes ARE in the tree now** — `nj_gfx::overdraw`,
-> `/tmp/nativejelly-overdraw`, `/tmp/nativejelly-drawmask` and `/tmp/nativejelly-heroground`. They were
+> `/tmp/nativejelly-overdraw` and `/tmp/nativejelly-drawmask` (`/tmp/nativejelly-heroground` was
+> too, until the hero vignette removed the experiment it switched — see below). They were
 > hand-transplanted from `blur/e4-overdraw` rather than merged: that branch's history was rewritten
 > with `filter-branch`, so it shares no ancestry with the baseline commits here, and a direct merge
 > conflicts in fifteen files while sitting ~24,000 lines behind — resolving it in the branch's
@@ -1013,7 +1014,8 @@ and `home-grid` straddles it (58 then 57, robust_min 56 both times; main read 56
 wash dithered; the census above is the evidence — 10.25M cycles a frame against a 3.14M
 floor, spread evenly over every class. Removing the gate cost it 58.5 → 57; keeping the gate is the
 banding measured above, so that trade is not available. The next levers are structural, not
-per-shader: extend the hero's one-pass ground (`fs_hero`) across the fold so the wash and the hero
+per-shader: extend the hero's one-pass ground (`fs_hero`, since removed: the hero's shade now rides
+the wash's own pass per vertex, `nj_gfx::gfx::shade`) across the fold so the wash and the hero
 scrim are one pass, and opaque card interiors that let the tiler skip the wash beneath them.
 `ui::idle`'s settle frame no longer has a renderer term to settle and could be retired separately.
 
