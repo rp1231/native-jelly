@@ -2553,7 +2553,7 @@ impl DetailScreen {
         // nothing there vanish and come back under a playing preview.
         let prose = p.alpha(self.preview_chrome * self.preview_prose);
         if let Some(d) = d {
-            self.draw_identity_line(prose, d, chain.meta_y, cx.measure);
+            self.draw_identity_line(prose, d, chain.meta_y, crate::route::detail_presents_dolby_vision(d), cx.measure);
             self.draw_ratings(prose, d, chain.ratings_y, cx.measure);
         }
         if !synopsis.is_empty() {
@@ -2586,7 +2586,17 @@ impl DetailScreen {
         );
     }
 
-    fn draw_identity_line(&self, p: Painter, d: &Detail, y: f32, measure: &dyn nj_machine::machine::Measure) {
+    /// `dolby_vision` is whether Play would PRESENT the video as Dolby Vision
+    /// ([`crate::route::detail_presents_dolby_vision`]), not whether the file carries it: a set or
+    /// route that plays only the HDR base layer reads "HDR".
+    fn draw_identity_line(
+        &self,
+        p: Painter,
+        d: &Detail,
+        y: f32,
+        dolby_vision: bool,
+        measure: &dyn nj_machine::machine::Measure,
+    ) {
         let ordinal = (d.kind == "episode" && d.season > 0 && d.index > 0)
             .then(|| crate::ui::fmt::episode_ordinal(d.season, d.index))
             .unwrap_or_default();
@@ -2631,7 +2641,7 @@ impl DetailScreen {
                 measure,
             ) + theme::space::XS;
         }
-        if let Some(range) = crate::ui::fmt::dynamic_range(d.hdr, d.dovi.present) {
+        if let Some(range) = crate::ui::fmt::dynamic_range(d.hdr, dolby_vision) {
             x += crate::ui::widgets::keyline_chip(p, x, cy, range, theme::TEXT_SECONDARY, measure)
                 + theme::space::XS;
         }

@@ -367,8 +367,13 @@ const TITLE_GAP: f32 = 0.0;
 /// The list's own air above its first row. `pub` because a panel that stacks something ABOVE the
 /// list (the Sources panel's level band) has to subtract it to put the SEAM on the space scale —
 /// otherwise the two paddings add and the gap lands between rungs.
-pub const TOP_PAD: f32 = 9.0;
-pub const BOT_PAD: f32 = 9.0;
+///
+/// 9 px, and derived rather than tuned: the even row padding (Plyn #1710) is the focused pill
+/// standing [`SIDE`] from the panel's top and bottom edges as it does from its sides, and the pill
+/// already sits [`PILL_INSET`] inside its row.
+pub const TOP_PAD: f32 = SIDE - PILL_INSET;
+/// The air below the last row: the same as above it ([`TOP_PAD`]).
+pub const BOT_PAD: f32 = TOP_PAD;
 /// Distance from a table frame's top edge to the cap-top of its first section label.
 ///
 /// Route screens use this to align that label with the narrative title in the neighbouring

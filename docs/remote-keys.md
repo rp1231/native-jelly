@@ -347,9 +347,10 @@ Pointer motion wakes the transport after four logical pixels of movement from th
 dismissal. If no pointer position is known, the first motion establishes that position. Stop
 still exits in one press.
 
-LG's cursor API handles cursor visibility when available. Older SDL builds use a transparent
-cursor until motion passes the gate. A click while that cursor is installed is translated to an
-OK down/up pair so it follows the remote's focused-control behavior.
+The pointer is hidden through LG's `SDL_webOSCursorVisibility`, and webOS brings it back on
+motion. Upstream also carries a transparent-cursor fallback, with its click-as-OK translation, for
+webOS 3.x SDL builds that lack that call; Native Jelly starts on webOS 4.0, where every release in
+`tools/fwcompat.py`'s inventory exports it, so it has neither.
 
 ## 8. BACK on the entry page — issues #16-#18 implemented 2026-09-03, all four roots covered 2026-09-07
 

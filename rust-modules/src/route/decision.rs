@@ -6234,21 +6234,8 @@ fn playback_preview_with_capability(
     d: &crate::metadata::Detail,
     capability: Option<nj_platform::devcaps::dv::DvCapability>,
 ) -> Option<Preview> {
-    // A SHOW's container carries no file of its own, so the page answers for the episode its Play
-    // button would start — the one the hero is already about. Its frame size and audio list are
-    // the show Detail's, which `fetch_item_streams` backfilled from that same episode.
-    let (part, vcodec) = match d.on_deck.as_ref().filter(|_| d.part.is_empty()) {
-        Some(ep) => (ep.part.as_str(), ep.vcodec.as_str()),
-        None => (d.part.as_str(), d.vcodec.as_str()),
-    };
-    let presentation = match capability {
-        Some(capability) => d.dovi.presentation_for_codec(
-            !crate::metadata::dv_withheld(),
-            capability,
-            vcodec,
-        ),
-        None => d.dovi.presentation_now(vcodec),
-    };
+    let (part, vcodec) = detail_played_file(d);
+    let presentation = detail_dv_presentation(d, vcodec, capability);
     let mode = direct_play_mode();
     // An audio track the viewer chose on this page is the only one Play may carry
     // (`ResolveEnv::audio_explicit`), so the answer is about that track alone.
@@ -6300,6 +6287,57 @@ pub(crate) fn playback_preview_with_capability_for_test(
     capability: nj_platform::devcaps::dv::DvCapability,
 ) -> Option<Preview> {
     playback_preview_with_capability(d, Some(capability))
+}
+
+/// The file the page's Play button would start: its part and video codec. A SHOW's container
+/// carries no file of its own, so the page answers for the episode its Play button would start —
+/// the one the hero is already about. Its frame size and audio list are the show Detail's, which
+/// `fetch_item_streams` backfilled from that same episode.
+fn detail_played_file(d: &crate::metadata::Detail) -> (&str, &str) {
+    match d.on_deck.as_ref().filter(|_| d.part.is_empty()) {
+        Some(ep) => (ep.part.as_str(), ep.vcodec.as_str()),
+        None => (d.part.as_str(), d.vcodec.as_str()),
+    }
+}
+
+/// The Dolby Vision decision a resolve would freeze for this page's file: the boot-latched `nodv`
+/// signal and the set's probed capability (`capability` overrides the probe for tests).
+fn detail_dv_presentation(
+    d: &crate::metadata::Detail,
+    vcodec: &str,
+    capability: Option<nj_platform::devcaps::dv::DvCapability>,
+) -> crate::metadata::DvPresentation {
+    match capability {
+        Some(capability) => d.dovi.presentation_for_codec(!crate::metadata::dv_withheld(), capability, vcodec),
+        None => d.dovi.presentation_now(vcodec),
+    }
+}
+
+/// Whether Play would put this page's video on the panel AS Dolby Vision — the fact the Detail
+/// identity row's dynamic-range chip names (Plyn #1348 names what the set presents, not what the
+/// file carries). Two things must hold: the route DECLARES the stream (`DvPresentation::Declare`
+/// — a set without confirmed support, an ineligible profile/codec pair, or a withheld `nodv` play
+/// sends no `DolbyHdrInfo` node and shows the HDR base layer), and no encoder runs: a direct play
+/// or a remux copies the declared stream (`plan::copied_video_dv`), a re-encode does not.
+pub(crate) fn detail_presents_dolby_vision(d: &crate::metadata::Detail) -> bool {
+    detail_presents_dolby_vision_with(d, None)
+}
+
+fn detail_presents_dolby_vision_with(
+    d: &crate::metadata::Detail,
+    capability: Option<nj_platform::devcaps::dv::DvCapability>,
+) -> bool {
+    let (_, vcodec) = detail_played_file(d);
+    detail_dv_presentation(d, vcodec, capability).declared().is_some()
+        && playback_preview_with_capability(d, capability).is_some_and(|p| p != Preview::Converts)
+}
+
+#[cfg(test)]
+pub(crate) fn detail_presents_dolby_vision_with_capability_for_test(
+    d: &crate::metadata::Detail,
+    capability: nj_platform::devcaps::dv::DvCapability,
+) -> bool {
+    detail_presents_dolby_vision_with(d, Some(capability))
 }
 
 static PLAY_GEN: AtomicU32 = AtomicU32::new(0);

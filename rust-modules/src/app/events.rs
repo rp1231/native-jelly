@@ -81,7 +81,7 @@ pub(crate) fn decode_key(ev: &[u8]) -> (u32, u32, u32) {
         let sym = rd_u32(ev, 20);
         // Rebuild the fork's packed state byte-for-byte: low byte pressed(1)/released(0),
         // bit 0x100 auto-repeat. Everything downstream tests exactly those two.
-        let state = pressed | if repeat != 0 { 0x100 } else { 0 };
+        let state = pressed | if repeat != 0 { KEY_STATE_REPEAT } else { 0 };
         let injected = if rd_u32(ev, 8) == SYNTH_WINDOW {
             u32::from(u16::from_ne_bytes([ev[24], ev[25]]))
         } else {
@@ -99,6 +99,10 @@ pub(crate) fn decode_key(ev: &[u8]) -> (u32, u32, u32) {
         (rd_u32(ev, 16), rd_u32(ev, 20), rd_u32(ev, 24))
     }
 }
+
+/// The auto-repeat bit of LG's fork's packed key `state` ([`decode_key`]): the low byte is
+/// pressed (1) / released (0), and this bit marks a press the driver stamped as a repeat.
+pub(crate) const KEY_STATE_REPEAT: u32 = 0x100;
 
 /// The `windowID` a SYNTHETIC key event carries on the host, marking it as one — see [`decode_key`]
 /// for why the wcode needs a marker beside it rather than standing on its own. Any value no real
