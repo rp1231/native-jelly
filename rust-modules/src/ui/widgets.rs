@@ -975,7 +975,7 @@ static VEIL_TEX: AtomicU32 = AtomicU32::new(0);
 /// renderer has no radial gradient, and the two alternatives both fail on this shape: a `grad4` quad
 /// is bilinear and, worse, square — it would spill past the tile's 14px corner ARC onto the shelf at
 /// full strength, exactly where the mark is strongest; and stepping it as N rounded-rect bands (the
-/// `art_scrim` fallback) is what `hero_scrim`'s doc already rejected for a field this wide, at a visible
+/// `art_scrim` fallback) is what the hero's old corner wedge rejected for a field this wide, at a visible
 /// alpha staircase with `GL_DITHER` off. `Painter::tex` takes a corner radius, so ONE draw of this
 /// gets the tile's own silhouette for free — the veil's other three corners live in fully
 /// transparent territory, so rounding them changes nothing.
@@ -2009,263 +2009,6 @@ pub(crate) fn art_scrim(p: Painter, card: Rect, rad: f32, h: f32, a: f32) {
     p.clip_clear();
 }
 
-// ---- The hero corner scrim: the wedge that makes hero copy legible over ARTWORK ---------------
-//
-// A **sibling** of `art_scrim`, deliberately not a direction flag on it: the rounded card's
-// bottom band and the full-bleed hero have different geometry and axes. What they share is
-// the rule: a label sits directly on
-// artwork only where something has bought it the contrast to.
-
-/// How far the hero wedge reaches before it is gone entirely: it peaks at x=0 and is exactly 0
-/// here. Four fifths of the panel, because it has to still be carrying weight under the RIGHT END
-/// of the longest lines, not just at the margin — detail's synopsis column runs to x=990
-/// (`MARGIN_X` + its `HERO_TEXT_W`) and its facts line to ~1270. A tighter falloff strands exactly
-/// the ends of the lines a long title or blurb produces. The last fifth of the frame is left
-/// completely alone: that is the side of the picture the composition is usually about.
-const HERO_SCRIM_W: f32 = 0.80 * crate::ui::consts::SCR_W; // 1536
-
-/// Where the wedge starts feathering in. Clears the tab track's own band ([`TOP_BAR_Y`] 62 +
-/// [`TAB_PILL_H`] 60 + [`TAB_TRACK_PAD`] 8 = 130) by 32px: the top chrome owns its legibility with
-/// its own dark capsule (`draw_tab_row`) and must not get a second treatment stacked under it.
-const HERO_SCRIM_TOP: f32 = 0.15 * crate::ui::consts::SCR_H; // 162
-/// Where the wedge reaches full strength — and the seam between its two quads, named once so the
-/// pair is watertight by construction. It sits above every hero TEXT anchor, which is what lets
-/// [`hero_scrim_a`] be a function of x alone: both heroes baseline their title on the bottom of a
-/// `hero_logo::band_h` band (home's stack bottoms out at y≈528, detail's on `TITLE_BOTTOM` 566), so
-/// the highest cap top on either screen is ~479, and every line below it is lower still.
-///
-/// What DOES cross this line is a clearLogo, which is art: the band is a layout floor and a squarer
-/// mark spills upward out of it as paint, to y=298 on detail and y=260 on home. Up there the wedge
-/// is still feathering in (~0.27 of its peak at y=260) rather than absent, which is the reason nit
-/// 2's taller logos were sequenced AFTER this component; the clearance that binds them is the top
-/// chrome's ([`TOP_BAR_BOTTOM`]), asserted in `home.rs`, not this knee.
-const HERO_SCRIM_KNEE: f32 = 0.39 * crate::ui::consts::SCR_H; // 421.2
-
-/// The mirrored RIGHT wedge — for a hero with a right-aligned column, which today means detail's
-/// "Starring" block at x 1270..1830, the one piece of hero copy the left wedge by definition cannot
-/// reach. Weaker and shorter than the left one because the bottom-up ramp is already ~0.65 across
-/// that band: this closes the gap, it does not carry the load. It is also the component's banding
-/// risk (`GL_DITHER` is deliberately off) — ~1 8-bit code per 4–5px near its origin. If it bands,
-/// make these SMALLER (steeper = fewer codes per pixel); never re-enable dithering.
-const HERO_SCRIM_R_W: f32 = 700.0;
-const HERO_SCRIM_R_TOP: f32 = 0.65 * crate::ui::consts::SCR_H; // 702
-const HERO_SCRIM_R_A: f32 = 0.50;
-
-/// Where the frame-wide ATMOSPHERIC ramp starts — the treatment's other half, which both heroes
-/// paint under this wedge (`screens::home`'s `Backdrop::draw` / `detail::draw_backdrop`): nothing above this
-/// line, running to the foot of the panel. It sits here with the wedge's own stops because it is
-/// one treatment's first stop, and it was declared verbatim, under the same name, in two screens.
-///
-/// The two screens' CURVES below it are deliberately **not** unified — home's is a two-stop ramp
-/// with a midpoint knee, detail's a single linear stop, and they land within ~0.05 alpha of each
-/// other everywhere. Retuning the atmospheric floor is a different decision from sharing its
-/// origin, and only the panel can judge it; the curves stay as `ui::landing_hero::base_scrim_a` /
-/// `detail::base_scrim_a`, which is also what the legibility table below grades.
-pub(crate) const HERO_BASE_SCRIM_Y0: f32 = 0.34 * crate::ui::consts::SCR_H; // 367.2
-
-/// The hero wedge's alpha at `x`, at or below [`HERO_SCRIM_KNEE`] — which is where every hero text
-/// anchor sits, by construction (see that const). Pure, because the legibility contract is graded
-/// on it: this is the arithmetic the anchor table in this module's tests reads, so the promise and
-/// the paint cannot come from two different curves.
-///
-/// `strength` is the screen's own hero fade (home's `env.hero_a`, detail's
-/// `hero_alpha(scroll, HERO_FADE)`), multiplied by [`crate::ui::landing_hero::PREVIEW_FIELD`]
-/// while a preview picture is bound. Everything scales by it, so the wedge leaves with the hero
-/// rather than lingering over the shelves. The clamp is that video-bound ceiling, not 1, so the
-/// raised row stays on this curve.
-pub(crate) fn hero_scrim_a(x: f32, strength: f32) -> f32 {
-    let u = (x.max(0.0) / HERO_SCRIM_W).min(1.0);
-    theme::SCRIM_TEXT_A
-        * (1.0 - u)
-        * strength.clamp(0.0, crate::ui::landing_hero::PREVIEW_FIELD)
-}
-
-/// The mirrored right wedge's alpha at `(x, y)` — [`hero_scrim_a`]'s sibling, and the only part of
-/// the field that is two-dimensional, since it feathers in from its left edge AND from its top and
-/// peaks only in the bottom-right corner. Pure for the same reason.
-pub(crate) fn hero_scrim_right_a(x: f32, y: f32, strength: f32) -> f32 {
-    let u = ((x - (crate::ui::consts::SCR_W - HERO_SCRIM_R_W)).max(0.0) / HERO_SCRIM_R_W).min(1.0);
-    let v =
-        ((y - HERO_SCRIM_R_TOP).max(0.0) / (crate::ui::consts::SCR_H - HERO_SCRIM_R_TOP)).min(1.0);
-    HERO_SCRIM_R_A * strength.clamp(0.0, crate::ui::landing_hero::PREVIEW_FIELD) * u * v
-}
-
-/// The wedge's quads as `(rect, [tl, tr, br, bl])`, built pure so the seam between quad 0 and
-/// quad 1 — the one structural bug this component can have — is host-gradeable. `n` is how many
-/// entries are live: 2, or 3 when `right`.
-///
-/// The whole field is **one ink at four alphas** ([`theme::scrim`]), which is [`Painter::grad4`]'s
-/// stated precondition: straight (non-premultiplied) rgba only interpolates exactly across a quad
-/// when the corners share an rgb.
-///
-/// | # | rect | field it produces |
-/// |---|---|---|
-/// | 0 | `(0, TOP, W, KNEE−TOP)` | feather-in: 0 along the whole top edge, the full wedge along the bottom |
-/// | 1 | `(0, KNEE, W, SCR_H−KNEE)` | constant in y → a pure horizontal ramp to the frame's foot |
-/// | 2 | `(SCR_W−R_W, R_TOP, R_W, SCR_H−R_TOP)` | feathers in from the top AND the left, peaking bottom-right |
-///
-/// **Quad 0 and quad 1 abut exactly**, and must keep doing so: quad 0's bottom pair (`bl→br` =
-/// edge→none) is identical to quad 1's top pair (`tl→tr` = edge→none) at every x, and the two share
-/// one float y. The reflex here is to reach for [`nj_gfx::gfx::snap`] — don't. [`art_scrim`]'s fallback snaps
-/// because an integer-truncated *scissor* meets a float *fill*; these are fill-to-fill quads
-/// sharing an edge, where the rasterizer's own fill rule already guarantees neither a gap (one row
-/// of unscrimmed BRIGHT artwork) nor a double-cover (one row of doubled scrim). Snapping would be
-/// cargo cult, and it would move the seam off the shared float.
-///
-/// **The corners are the closed forms EVALUATED AT THE CORNERS**, not a second hand-written copy of
-/// them: a quad's corner alpha is exactly what [`hero_scrim_a`] / [`hero_scrim_right_a`] say at that
-/// `(x, y)`, so at the corners the field the legibility contract is graded on and the field that is
-/// painted cannot drift — the tests below no longer assert that agreement, only the part
-/// construction cannot pin (that the closed forms are affine / bilinear in BETWEEN the corners,
-/// which is the shape `grad4` can actually interpolate). It also gives the two closed forms the
-/// production caller they otherwise lacked. Both clamp `strength` themselves, so it is passed raw.
-pub(crate) fn hero_scrim_quads(strength: f32, right: bool) -> ([(Rect, [[f32; 4]; 4]); 3], usize) {
-    let (sw, sh) = (crate::ui::consts::SCR_W, crate::ui::consts::SCR_H);
-    // the wedge peaks at its left margin and is gone by `HERO_SCRIM_W`; the right one peaks in the
-    // bottom-right corner of the panel, which is the corner it is anchored to
-    let none = theme::scrim(hero_scrim_a(HERO_SCRIM_W, strength));
-    let edge = theme::scrim(hero_scrim_a(0.0, strength));
-    let redge = theme::scrim(hero_scrim_right_a(sw, sh, strength));
-    let mut q = [(Rect::new(0.0, 0.0, 0.0, 0.0), [none; 4]); 3];
-    q[0] = (
-        Rect::new(
-            0.0,
-            HERO_SCRIM_TOP,
-            HERO_SCRIM_W,
-            HERO_SCRIM_KNEE - HERO_SCRIM_TOP,
-        ),
-        [none, none, none, edge],
-    );
-    q[1] = (
-        Rect::new(0.0, HERO_SCRIM_KNEE, HERO_SCRIM_W, sh - HERO_SCRIM_KNEE),
-        [edge, none, none, edge],
-    );
-    if right {
-        q[2] = (
-            Rect::new(
-                sw - HERO_SCRIM_R_W,
-                HERO_SCRIM_R_TOP,
-                HERO_SCRIM_R_W,
-                sh - HERO_SCRIM_R_TOP,
-            ),
-            [none, none, redge, none],
-        );
-    }
-    (q, if right { 3 } else { 2 })
-}
-
-/// Draw the hero corner scrim: the darkening for copy that sits directly on a full-bleed backdrop,
-/// along the one axis a bottom-up ramp has nothing to say about.
-///
-/// Both heroes already paint a frame-wide atmospheric ramp, and both bottom-anchor their text
-/// column well ABOVE the band where that ramp reaches strength — the HERO-72 title's cap top gets
-/// ~0.11 of it. The ramp cannot simply be raised, because at any given y it is uniform across all
-/// 1920px: enough alpha to rescue the title would put 60% black over the whole picture at the
-/// title's y. So the corner the text is IN gets its own field instead, and the ramp goes on doing
-/// the job it is good at (mood, and the depth under the shelf line).
-///
-/// `strength` is the screen's own hero fade — see [`hero_scrim_a`]. `right` adds the mirrored wedge
-/// for a hero with a RIGHT-aligned column (detail's "Starring"); home has none and passes `false`.
-///
-/// Call it INSIDE the backdrop, before any hero content is drawn: it exists to darken artwork, and
-/// a wedge over the text would be a dimmer, not a scrim.
-pub(crate) fn hero_scrim(p: Painter, strength: f32, right: bool) {
-    if strength <= 0.0 {
-        return;
-    }
-    let (q, n) = hero_scrim_quads(strength, right);
-    for (r, k) in q.iter().take(n) {
-        p.grad4(*r, *k);
-    }
-}
-
-/// Is the one-pass hero ground armed? `/tmp/nativejelly-heroground`, read once at boot.
-///
-/// EXPERIMENT, not a default. The shipped path is the four blended quads, and it stays reachable
-/// on one binary so the two are an A/B rather than a replacement.
-static HERO_GROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Arm the one-pass hero ground (`app.rs`, from the dev trigger).
-pub(crate) fn set_hero_ground(on: bool) {
-    HERO_GROUND.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// May a hero draw its ground in one pass? Both halves must hold: the trigger, and a program that
-/// actually linked (`gfx::hero_ground_ok`) — a driver that refused it keeps the shipped picture.
-pub(crate) fn hero_ground_armed() -> bool {
-    HERO_GROUND.load(std::sync::atomic::Ordering::Relaxed) && nj_gfx::gfx::hero_ground_ok()
-}
-
-/// The one-pass ground's WEDGE field, exactly as `fs_hero.frag` evaluates it from the same four
-/// numbers. Pure, and written twice on purpose: a GLSL expression cannot be graded by `make check`,
-/// so this is the copy the tests pin against [`hero_scrim_quads`] — the shipped picture — at every
-/// corner of both its quads. If the shader and this ever disagree, the test is the one that is
-/// right and the shader is the bug.
-pub(crate) fn hero_ground_wedge_a(wedge: [f32; 4], x: f32, y: f32) -> f32 {
-    let u = (x / wedge[1]).clamp(0.0, 1.0);
-    let v = ((y - wedge[2]) / (wedge[3] - wedge[2])).clamp(0.0, 1.0);
-    wedge[0] * (1.0 - u) * v
-}
-
-/// The one-pass ground's atmospheric RAMP field, as `fs_hero.frag` evaluates it — two linear
-/// segments meeting at `ramp[1]`, from `(ramp[0], 0)` through `(ramp[1], ramp[2])` to
-/// `(SCR_H, ramp[3])`. Same contract as [`hero_ground_wedge_a`]: the tests pin it against the
-/// screen's own curve.
-pub(crate) fn hero_ground_ramp_a(ramp: [f32; 4], y: f32) -> f32 {
-    let t0 = ((y - ramp[0]) / (ramp[1] - ramp[0])).clamp(0.0, 1.0);
-    let t1 = ((y - ramp[1]) / (crate::ui::consts::SCR_H - ramp[1])).clamp(0.0, 1.0);
-    ramp[2] * t0 + (ramp[3] - ramp[2]) * t1
-}
-
-/// The wedge's four shader parameters for a hero at `strength` — the ONE place they are derived,
-/// so the draw and the test cannot read two different geometries.
-pub(crate) fn hero_ground_wedge(strength: f32) -> [f32; 4] {
-    [
-        hero_scrim_a(0.0, strength),
-        HERO_SCRIM_W,
-        HERO_SCRIM_TOP,
-        HERO_SCRIM_KNEE,
-    ]
-}
-
-/// THE HERO GROUND IN ONE PASS — the backdrop art carrying both scrim fields, instead of the art
-/// plus [`hero_scrim`]'s two quads plus the screen's own two atmospheric-ramp bands.
-///
-/// **This is the same picture by construction, not a cheaper approximation of it.** Both fields are
-/// closed forms of the authored pixel position, both are [`theme::SCRIM_INK`], and two straight-alpha
-/// layers of one ink compose exactly as `a1 + a2 - a1*a2`; `fs_hero.frag` carries the algebra and
-/// the one thing that does differ (the shipped path quantises the framebuffer three times where
-/// this quantises once).
-///
-/// **Why it is worth a program of its own.** Measured on the dev television with
-/// `/tmp/nativejelly-overdraw`: Home's hero submits 5.39M authored pixels against a 2.07M-pixel panel
-/// — 2.60x — and the ramp (1,368,576 px) plus the wedge (1,410,048 px) are 52% of it, for fields
-/// that are three ALU operations each. Their cost is not their shading, it is that they are 2.78M
-/// more fragments through the blender landing on pixels the art has already written.
-///
-/// `art` is the resolved texture and the rect [`crate::screens::home`] would have drawn it at; `art_a`
-/// its tint alpha; `ramp` is the screen's atmospheric curve as `(y0, knee, a_knee, a_foot)` —
-/// **the screen's, not this module's**, because home's is a two-stop curve with a midpoint knee and
-/// detail's a single linear stop, and unifying them is a design decision nobody has taken.
-/// `strength` is the hero fade the wedge scales with, exactly as [`hero_scrim`] takes it.
-///
-/// The CALLER owns the preconditions, because they are all facts about the screen's own state: the
-/// art must be there and be the only layer (a hero FLIP slides two of them, and one quad cannot
-/// carry a scrim over both), and the wedge must actually be wanted. Anything else falls back.
-pub(crate) fn hero_ground(
-    p: Painter,
-    tex: u32,
-    r: Rect,
-    art_a: f32,
-    ramp: [f32; 4],
-    strength: f32,
-) {
-    // The wedge's own geometry, in the same authored units [`hero_scrim_quads`] builds its corners
-    // from — and its peak through the very function the legibility table is graded on, so the one
-    // pass and the four quads cannot be two different curves.
-    p.hero_ground(tex, r, art_a, ramp, hero_ground_wedge(strength));
-}
-
 /// The profile chip's diameter: ONE control height with the tab pills and the circle-button
 /// family, so the focused chip's capsule — the avatar plus [`TAB_TRACK_PAD`] all round — is
 /// exactly the tab-bar track's band, and the two sit concentric on the top chrome line.
@@ -3278,114 +3021,67 @@ impl AmbientWash {
     pub(crate) fn draw(&self, p: Painter, r: Rect) {
         p.ambient(r, 1.0, self.corners.map(|c| [c[0].pos, c[1].pos, c[2].pos]));
     }
-    /// **Paint the whole GROUND over `r`: this wash, the photograph dissolving over it, and the
-    /// screen's atmospheric ramp of scrim ink over both** — the same picture as
-    /// [`draw`](Self::draw), then `p.tex_uv(art…)` at radius 0, then the ramp's full-width `rect`s,
-    /// in as few passes as the geometry allows: ONE per pixel. Where the art covers the wash, wash,
-    /// art and ramp are one fragment ([`Painter::ambient_art`]); everywhere else the wash carries
-    /// the ramp per vertex ([`Painter::ambient_inked`]), which costs its fragment nothing.
+    /// **Paint the whole GROUND over `panel`: this wash, the photograph dissolving over it, and the
+    /// hero's shade over both** — the same picture as [`draw`](Self::draw), then `p.tex_uv(art…)` at
+    /// radius 0, then [`Painter::vignette`], in as few passes as the geometry allows: ONE per pixel.
+    /// Where the art covers the wash, wash, art and shade are one fragment
+    /// ([`Painter::ambient_art`]); everywhere else the wash carries the shade per vertex
+    /// ([`Painter::ambient_inked`]), which costs its fragment nothing.
     ///
     /// **Why.** Home's snap dive and Detail's scroll both fade their photograph while it moves, so
     /// on every frame of the motion the wash shows through it — and the layered ground was the
-    /// wash, the art and the ramp as three full-width passes over most of the panel. On the dev
+    /// wash, the art and the shade as three full-width passes over most of the panel. On the dev
     /// television (Mali-T820, arithmetic-bound) Home's dive ran 17–24 ms a frame across its whole
     /// curve; `gfx::draw_art_wash` records what each fold was worth.
     ///
-    /// The art is always drawn — in the wash's pass when it can be, as its own layer over the wash
-    /// otherwise (a driver that refused the program, or art that misses `r`). Returns whether it
-    /// TOOK THE RAMP: when it did not, the ramp is the caller's to draw as before, over all of
-    /// this — which is also the answer whenever the ramp would have had to go UNDER an art that
-    /// stayed a layer of its own. Every fallback is the layered picture, never a different one.
+    /// The shade rides the wash in [`Vignette::cells`](nj_gfx::gfx::shade::Vignette::cells), so the
+    /// mesh stays within two codes of the field the legibility contract is graded on. Every fallback
+    /// (a driver that refused a program, art that misses `panel`) is the layered picture: the art
+    /// as its own layer over the wash, and the shade as its own layer over both.
     pub(crate) fn draw_ground(
         &self,
         p: Painter,
-        r: Rect,
+        panel: Rect,
         art: Option<WashArt>,
-        ramp: Option<WashRamp>,
-    ) -> bool {
+        shade: nj_gfx::gfx::shade::Vignette,
+    ) {
+        use nj_gfx::gfx::{self, shade as field};
         let art = art.filter(|a| a.tex != 0);
-        let split = art.and_then(|a| art_wash_split(r, a.rect)).filter(|_| nj_gfx::gfx::art_wash_ok());
-        let art_taken = split.is_some();
-        // The ramp sits over the art: it can only join the wash if the art did (or there is none).
-        let ramp = ramp.filter(|_| nj_gfx::gfx::wash_ink_ok() && (art.is_none() || art_taken));
-        let (over, bands) = match split {
-            Some((over, bands)) => (Some(over), bands),
-            None => (None, [Some(r), None, None, None]),
+        let split = art.and_then(|a| art_wash_split(panel, a.rect)).filter(|_| gfx::art_wash_ok());
+        let folded = !shade.is_none() && gfx::wash_ink_ok() && (art.is_none() || split.is_some());
+        let ink = if folded { shade } else { field::Vignette::NONE };
+        let cells = |r: Rect| {
+            let cut = folded.then(|| shade.cells(r, panel));
+            cut.into_iter().flatten().chain((!folded).then_some(r))
         };
-        let corners = |b: Rect| {
-            [(b.x, b.y), (b.x + b.w, b.y), (b.x + b.w, b.y + b.h), (b.x, b.y + b.h)]
-                .map(|(x, y)| self.sample(r, x, y))
+        let corners = |r: Rect| {
+            [(r.x, r.y), (r.x + r.w, r.y), (r.x + r.w, r.y + r.h), (r.x, r.y + r.h)]
+                .map(|(x, y)| self.sample(panel, x, y))
         };
-        let knees = ramp.map_or([None, None], |q| [Some(q.stops[0].0), Some(q.stops[1].0)]);
-        let ink = |b: Rect| {
-            ramp.map_or(([0.0; 4], [0.0; 2]), |q| (q.ink, [q.alpha(b.y), q.alpha(b.y + b.h)]))
+        let (overlap, bands) = match split {
+            Some((overlap, bands)) => (Some(overlap), bands),
+            None => (None, [Some(panel), None, None, None]),
         };
-        for band in bands.into_iter().flatten() {
-            for b in cut_at(band, knees) {
-                if ramp.is_some() {
-                    p.ambient_inked(b, corners(b), ink(b));
-                } else {
-                    p.ambient(b, 1.0, corners(b));
+        for cell in bands.into_iter().flatten().flat_map(cells) {
+            if folded {
+                p.ambient_inked(cell, corners(cell), panel, ink);
+            } else {
+                p.ambient(cell, 1.0, corners(cell));
+            }
+        }
+        if let Some(art) = art {
+            if let Some(overlap) = overlap {
+                for cell in cells(overlap) {
+                    p.ambient_art(cell, corners(cell), art.tex, art.rect, art.uv, art.tint, panel, ink);
                 }
+            } else {
+                p.tex_uv(art.tex, art.uv, art.rect, 0.0, art.tint);
             }
         }
-        if let (Some(over), Some(a)) = (over, art) {
-            for b in cut_at(over, knees) {
-                p.ambient_art(b, corners(b), a.tex, a.rect, a.uv, a.tint, ink(b));
-            }
-        }
-        if !art_taken {
-            if let Some(a) = art {
-                p.tex_uv(a.tex, a.uv, a.rect, 0.0, a.tint);
-            }
-        }
-        ramp.is_some()
-    }
-}
-
-/// A screen's ATMOSPHERIC RAMP as [`AmbientWash::draw_ground`] carries it: `ink` (a scrim colour;
-/// its alpha is ignored) at no alpha above `stops[0].0`, then linear through the three
-/// `(y, alpha)` stops, holding the last below it. Home's is two segments with a midpoint knee;
-/// Detail's is one, which it writes by repeating its foot.
-#[derive(Clone, Copy)]
-pub(crate) struct WashRamp {
-    pub ink: [f32; 4],
-    pub stops: [(f32, f32); 3],
-}
-
-impl WashRamp {
-    /// The ramp's alpha at `y` — the curve the layered `rect`s drew, stop to stop.
-    pub(crate) fn alpha(&self, y: f32) -> f32 {
-        let [s0, s1, s2] = self.stops;
-        let seg = |(y0, a0): (f32, f32), (y1, a1): (f32, f32)| {
-            if y1 - y0 <= 0.0 { a1 } else { a0 + (a1 - a0) * ((y - y0) / (y1 - y0)).clamp(0.0, 1.0) }
-        };
-        if y <= s0.0 {
-            0.0
-        } else if y <= s1.0 {
-            seg(s0, s1)
-        } else {
-            seg(s1, s2)
+        if !folded {
+            p.vignette(panel, shade);
         }
     }
-}
-
-/// `r` cut into horizontal strips at the ramp's knees, each on a pixel row (the same
-/// `ceil(y - 0.5)` rule as [`art_wash_split`]), so the ramp is ONE straight segment within every
-/// strip — which is what lets a strip carry it per vertex exactly.
-pub(crate) fn cut_at(r: Rect, knees: [Option<f32>; 2]) -> impl Iterator<Item = Rect> {
-    let (top, bottom) = (r.y, r.y + r.h);
-    let mut ys = [top, bottom, bottom, bottom];
-    for (i, k) in knees.into_iter().enumerate() {
-        if let Some(k) = k {
-            ys[i + 1] = (k - 0.5).ceil().clamp(top, bottom);
-        }
-    }
-    ys[3] = bottom;
-    ys.sort_by(f32::total_cmp);
-    (0..3).filter_map(move |i| {
-        (ys[i + 1] > ys[i]).then(|| Rect::new(r.x, ys[i], r.w, ys[i + 1] - ys[i]))
-    })
 }
 
 /// The photograph [`AmbientWash::draw_ground`] lays over its wash: exactly the arguments the
@@ -5605,9 +5301,9 @@ impl Default for StripRender {
 /// | the flat capsule this replaced (`TAB_TRACK_A_TOP` .72) | L\* 27.5 | **9.74:1** |
 /// | the band's face, solved for a dark track | L\* 75.4 | **1.86:1** |
 ///
-/// At L\* 80 it is 2.54:1. Nothing in the app darkens the top band before this — `home`'s
-/// atmospheric ramp starts at `HERO_BASE_SCRIM_Y0` (367) and the hero wedge at `HERO_SCRIM_TOP`
-/// (162) — so those are raw backdrop pixels, and `gfx::sample_ground`'s own note records a census
+/// At L\* 80 it is 2.54:1. Nothing in the app darkens the track's band before this — the hero's
+/// vignette (`nj_gfx::gfx::shade`) is centred above the picture's right third and is ≤0.01 across
+/// the top centre (it reaches ~0.29 only out at the profile chip) — so those are raw backdrop pixels, and `gfx::sample_ground`'s own note records a census
 /// finding a MEDIAN 26.8 L\* span across five taps of the track alone, a third of heroes over 40.
 /// The band is half again as wide as the track.
 ///

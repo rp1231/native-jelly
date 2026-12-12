@@ -72,63 +72,17 @@ fn mid_dive_the_art_keeps_the_top_and_the_wash_alone_has_the_foot() {
     assert_eq!(bands.map(q), [None, Some((0.0, 600.0, SCR_W, SCR_H - 600.0)), None, None]);
 }
 
-/// Home's ramp as the ground carries it is `base_scrim_a` — the curve the two layered `rect`s
-/// drew and the legibility table is graded on — at both stops, either side of each, and beyond.
 #[test]
-fn the_grounds_ramp_is_the_hero_scrim_curve() {
-    for hero_a in [0.02f32, 0.35, 1.0] {
-        let [y0, knee, mid, foot] = crate::ui::landing_hero::base_scrim_ramp(hero_a);
-        let ramp = WashRamp { ink: theme::scrim(1.0), stops: [(y0, 0.0), (knee, mid), (SCR_H, foot)] };
-        for y in [0.0f32, 200.0, y0, y0 + 0.4, 500.0, knee - 1.0, knee, knee + 1.0, 900.0, SCR_H] {
-            let want = crate::ui::landing_hero::base_scrim_a(y, hero_a);
-            assert!((ramp.alpha(y) - want).abs() < 1e-5, "hero_a {hero_a} y {y}: {} vs {want}", ramp.alpha(y));
-        }
-    }
-    // Detail's single stop, written by repeating its foot: linear to the foot, never a divide by 0.
-    let ramp = WashRamp { ink: theme::scrim(1.0), stops: [(400.0, 0.0), (SCR_H, 0.6), (SCR_H, 0.6)] };
-    assert_eq!(ramp.alpha(400.0), 0.0);
-    assert!((ramp.alpha(740.0) - 0.3).abs() < 1e-6);
-    assert!((ramp.alpha(SCR_H) - 0.6).abs() < 1e-6);
-}
-
-/// **The ramp is carried per VERTEX, so it must be one straight segment inside every strip.** The
-/// strips `cut_at` makes tile their rect, cut on whole rows at the knees, and within each the
-/// ramp at every pixel centre is the linear interpolation of its two edge values — which is what
-/// the vertex shader's `mix(u_inka.x, u_inka.y, a_pos.y)` interpolates to.
-#[test]
-fn the_ramp_is_straight_inside_every_strip_the_ground_draws() {
-    let [y0, knee, mid, foot] = crate::ui::landing_hero::base_scrim_ramp(1.0);
-    let ramp = WashRamp { ink: theme::scrim(1.0), stops: [(y0, 0.0), (knee, mid), (SCR_H, foot)] };
-    for band in [Rect::FULL, Rect::new(0.0, 600.0, SCR_W, 480.0), Rect::new(0.0, 0.0, SCR_W, 300.0)] {
-        let strips: Vec<Rect> = cut_at(band, [Some(y0), Some(knee)]).collect();
-        let covered: f32 = strips.iter().map(|s| s.h).sum();
-        assert_eq!(covered, band.h, "{band:?}: strips {strips:?} must tile it");
-        for s in &strips {
-            let (a0, a1) = (ramp.alpha(s.y), ramp.alpha(s.y + s.h));
-            for y in rows(s.y, s.h) {
-                let c = y as f32 + 0.5;
-                let lerp = a0 + (a1 - a0) * (c - s.y) / s.h;
-                // A knee snapped to its row moves the kink by at most half a pixel.
-                assert!((lerp - ramp.alpha(c)).abs() < 2e-3, "{band:?} strip {s:?} y {c}: {lerp} vs {}",
-                    ramp.alpha(c));
-            }
-        }
-    }
-}
-
-/// `fs_art_wash.frag`'s ONE blend is the layered picture's three: the dithered wash, the art over it
-/// at `art.a * tint.a`, and the ramp's ink over both — executed, channel by channel, over a grid.
-#[test]
-fn one_opaque_fragment_is_the_wash_the_art_and_the_ramp_stacked() {
+fn one_opaque_fragment_is_the_wash_the_art_and_the_shade_stacked() {
     let over = |dst: f32, src: f32, a: f32| dst * (1.0 - a) + src * a;
     let mix = |x: f32, y: f32, a: f32| x + (y - x) * a;
-    const INK: f32 = 0.04;
+    let ink = theme::SCRIM_BLACK_INK[0];
     for wash in [0.0f32, 0.23, 1.0] {
         for art in [0.0f32, 0.62, 1.0] {
             for a in [0.0f32, 0.3, 0.97, 1.0] {
                 for inka in [0.0f32, 0.18, 0.94] {
-                    let layered = over(over(wash, art, a), INK, inka);
-                    let one = mix(mix(wash, art, a), INK, inka);
+                    let layered = over(over(wash, art, a), ink, inka);
+                    let one = mix(mix(wash, art, a), ink, inka);
                     assert!((one - layered).abs() < 1e-6, "wash {wash} art {art} a {a} ink {inka}");
                 }
             }

@@ -2,13 +2,13 @@
 
 ## Player / trailer preview
 
-### Grade `hero_scrim_a`'s legibility contract against synopsis text over live trailer video
+### Grade the hero shade's legibility contract against synopsis text over live trailer video
 
-**What:** Add a row to `widgets::hero_scrim_a`'s anchor table for "synopsis-weight (`LABEL` 26px)
-text over a bound video plane at `field=1.35`" and grade it against a real device capture, real
-trailer content. *(The `landing_hero::PROMOTED_FIELD` half of this item is GONE as of 2026-09-17:
-full-trailer mode draws no page chrome at all, so the wedge eases to 0.0 and the constant was
-deleted.)*
+**What:** `widgets_hero_scrim_tests` now grades the preview synopsis and the compact logo under
+Detail's trailer shade (`landing_hero::detail_shade` at `field=1.35`) — but only over a flat
+encoded grey. Grade it against a real device capture, real trailer content. *(The
+`landing_hero::PROMOTED_FIELD` half of this item is GONE as of 2026-09-17: full-trailer mode draws
+no page chrome at all, so the shade eases to 0.0 and the constant was deleted.)*
 
 **Why:** `docs/trailer-ux-plan.md` §2.3 keeps the detail hero's synopsis visible during background
 trailer autoplay for the first time — previously no prose was ever drawn over playing video, only

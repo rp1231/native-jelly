@@ -63,10 +63,9 @@ END = "<!-- END GENERATED -->"
 #     nativejelly-remote       release 0   dev 2      the world-writable FIFO
 #     nativejelly-capture      release 0   dev 1      the TCP capture listener
 #     nativejelly-drawmask     release 0   dev 1
-#     nativejelly-heroground   release 0   dev 2
 #
 # `nativejelly-overdraw` is NOT in this list and must not be added: it counted **1 in the release
-# binary**, because `shaders/fs_hero.frag` names it in a COMMENT and the shader source is
+# binary**, because `shaders/fs_hero.frag` (since removed) named it in a COMMENT and the shader source is
 # `include_str!`'d, so the literal ships in every configuration. That is the whole hazard of
 # string-table evidence in one example — the string is there and the code is not.
 DEV_WITNESSES = (
@@ -74,7 +73,6 @@ DEV_WITNESSES = (
     b"nativejelly-remote",
     b"nativejelly-capture",
     b"nativejelly-drawmask",
-    b"nativejelly-heroground",
 )
 
 # A build machine's directory layout inside a shipped file: `ci/hostpath.py`, the one rule

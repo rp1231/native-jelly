@@ -10,10 +10,11 @@
 // arithmetic-bound, so the pass has to go, not get cheaper: here the wash is evaluated where the
 // art already is, and one fragment does the work of two.
 //
-// The wash is opaque, so the layered result — wash, then the art, then the screen's atmospheric
-// ramp of scrim ink over both (`gfx::draw_ambient_inked` has the ramp's half) — is exactly
+// The wash is opaque, so the layered result — wash, then the art, then the hero's shade of black
+// ink over both (`gfx::shade`, which `vs_ambient.vert` evaluates per vertex into `v_inka`) — is
+// exactly
 //
-//   dst' = mix(mix(wash, art * tint.rgb, art.a * tint.a), ink, ramp)
+//   dst' = mix(mix(wash, art * tint.rgb, art.a * tint.a), ink, shade)
 //
 // and the wash takes its noise BEFORE the photograph is laid over it, as it did as a layer. What
 // differs is 8-bit rounding: one quantisation where the layers made three.
@@ -25,8 +26,8 @@ varying vec4 v_col;
 varying highp vec2 v_cuv;
 uniform sampler2D u_tex;
 uniform vec4 u_tint;   // the art's tint; alpha already carries the painter's cascade
-varying float v_inka;  // the ink ramp's alpha here (0 where the screen has no ramp)
-uniform vec3 u_ink;    // the ramp's ink, carrying the painter's rgb gain
+varying float v_inka;  // the hero shade's alpha here (0 where the screen has none)
+uniform vec3 u_ink;    // the shade's ink, carrying the painter's rgb gain
 void main(){
   vec4 c = texture2D(u_tex, v_cuv);
   vec3 g = mix(plx_dither(v_col.rgb), c.rgb * u_tint.rgb, c.a * u_tint.a);

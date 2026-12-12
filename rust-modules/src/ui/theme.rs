@@ -630,10 +630,9 @@ pub const SCRIM_BLACK_INK: [f32; 3] = [BLACK[0], BLACK[1], BLACK[2]];
 ///
 /// MEASURED, not chosen. The panel is plain 888 with no sRGB framebuffer anywhere in the tree, so a
 /// token value IS an sRGB code and GL's blend is a straight lerp in that space — which makes the
-/// whole derivation arithmetic. It lives on [`crate::ui::widgets::hero_scrim`] and is asserted by
-/// that component's anchor table, so brightening a text token and re-deriving this stay one edit.
-/// The binding case is a `TEXT_SECONDARY` BODY line where the hero's bottom-up ramp supplies only
-/// ~0.29: it needs 0.655 total, so the wedge must carry ~0.51 there and rather more at the title.
+/// whole derivation arithmetic. It was derived for the hero's old corner wedge; the hero's shade is
+/// now a vignette (`nj_gfx::gfx::shade`) graded line by line in `widgets_hero_scrim_tests`, and
+/// this weight serves the surfaces that still put one flat scrim behind copy on artwork.
 ///
 /// The same weight the tab bar's own track capsule already uses for the same job over the same
 /// artwork ([`TAB_TRACK_A_TOP`]) — one value per role, arrived at independently twice. An alpha
@@ -1016,8 +1015,8 @@ pub const GLASS_RIM_MAX: f32 = 0.4;
 pub const OVERLAY_FOCUS_PILL: [f32; 4] = with_a(WHITE, 0.14);
 /// The shared top tab bar's **TRACK** — the recessed near-black capsule the tab pills sit in, and
 /// the one thing that owns their legibility over bright hero art (inside it a plain segment can stay
-/// bare [`TEXT_TERTIARY`] text, and the wedge above deliberately stops short of it: see
-/// `widgets::HERO_BASE_SCRIM_Y0`). Dark-material weight — light enough to keep a hint of the
+/// bare [`TEXT_TERTIARY`] text, and the hero's vignette, centred above the picture's right third,
+/// leaves the top centre bare: `nj_gfx::gfx::shade`). Dark-material weight — light enough to keep a hint of the
 /// artwork, dark enough that tertiary ink holds over near-white art — and a GRADIENT: this top stop
 /// plus [`TAB_TRACK_BOT`].
 ///
