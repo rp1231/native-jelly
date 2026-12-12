@@ -1036,10 +1036,12 @@ fn calendar_bands(rows: Vec<LibrarySection>, sort: RailSort) -> Vec<LibrarySecti
         return rows;
     }
     let Some(newest) = rows.iter().filter_map(|row| rail_year(&row.title)).max() else { return rows; };
+    // Single years reach back to a decade's start, so every decade band below is whole.
+    let first_single = (newest - 9) / 10 * 10;
     let mut bands = Vec::new();
     for row in rows {
         let label = match rail_year(&row.title) {
-            Some(year) if year < newest - 9 => format!("{}s", year / 10 * 10),
+            Some(year) if year < first_single => format!("{}s", year / 10 * 10),
             Some(year) if year < newest => year.to_string(),
             _ => row.title,
         };
@@ -1138,6 +1140,18 @@ fn played_after(last: &str, seen: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A decade band holds the whole decade: the years kept one by one run back to the start of
+    /// the decade ten years before the newest, so no "2010s" sits after 2017, 2018 and 2019.
+    #[test]
+    fn calendar_bands_keep_whole_decades() {
+        let rows = ["2026-03", "2019", "2017", "2012", "2010", "2009", "1995"].into_iter()
+            .fold(Vec::new(), |mut rows, label| { append_rail_band(&mut rows, label.into(), 1); rows });
+        let bands: Vec<_> = calendar_bands(rows, RailSort::DateAdded).into_iter()
+            .map(|band| (band.title, band.size)).collect();
+        assert_eq!(bands, [("2026-03", 1), ("2019", 1), ("2017", 1), ("2012", 1), ("2010", 1),
+            ("2000s", 1), ("1990s", 1)].map(|(label, n)| (label.to_string(), n)));
+    }
 
     /// A server with Live TV channels gets an On Now shelf of them; one with none (Live TV off,
     /// no tuner, or a user it is not enabled for) gets no shelf at all.
