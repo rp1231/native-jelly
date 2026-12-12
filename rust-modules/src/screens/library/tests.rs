@@ -414,6 +414,46 @@ fn owned_rail_keeps_the_fixed_legacy_origin_and_short_window() {
     }
 }
 
+/// **A rail of bands is wider than the letters' and still keeps inside the safe margin and clear
+/// of the posters** (code review of the sort rail): its track ends where the letters' ends, the
+/// grid gives way by the extra width with the letters' own gap, and the rail's focus stops are the
+/// rect it draws.
+#[test]
+fn a_banded_rail_keeps_inside_the_safe_margin_and_clear_of_the_posters() {
+    let _guard = nj_base::testlock::serial();
+    let sid = crate::catalog::ServerId::from_raw(0);
+    let items = || (0..36).map(|i| Some(crate::catalog_fetch::PmsMovie { sid, rk: format!("{i}"), ..Default::default() })).collect();
+    let letters = || ["95%", "90%", "85%", "<75%"].iter().map(|label| (label.to_string(), 9)).collect();
+    let rail_and_grid = |listing: crate::stores::browse::ListingSnapshot| {
+        let mut fixture = Fixture::new();
+        fixture.listing = listing;
+        let page = fixture.screen();
+        let cx = fixture.cx(Some(page.key(page.pair.detail.elems[0])));
+        let mut groups = Vec::new();
+        page.groups(&cx, &mut groups);
+        let rail = groups.iter().find(|g| g.id == page.pair.groups_config().master).expect("a live rail").extent;
+        let grid = groups.iter().find(|g| g.id == page.pair.groups_config().detail).expect("a grid").extent;
+        let last = page.pair.detail.elems[page.layout.cols() - 1];
+        let card = page.place(&last, &fixture.cx(None), At::SpringTarget).unwrap().rect;
+        let stop = page.place(&page.pair.master.elems[0], &cx, At::SpringTarget).unwrap().rect;
+        (rail, grid, card, stop)
+    };
+    let (letters_rail, letters_grid, _, _) = rail_and_grid(
+        crate::browse::view::ListingSnapshot::fixture(sid, items(), letters()));
+    let (rail, grid, card, stop) = rail_and_grid(
+        crate::browse::view::ListingSnapshot::fixture(sid, items(), letters()).with_sort("audienceRating", true));
+    assert!(rail.w > letters_rail.w, "bands need a wider track than letters: {rail:?}");
+    assert!(rail.x + rail.w <= SCR_W - MARGIN_X + 0.01, "the banded track ends inside the safe margin: {rail:?}");
+    assert!((rail.x + rail.w - (letters_rail.x + letters_rail.w)).abs() < 0.01,
+        "both tracks end at one right edge: {rail:?} vs {letters_rail:?}");
+    let letters_air = letters_rail.x - (letters_grid.x + letters_grid.w);
+    assert!(letters_air > 0.0);
+    assert!((rail.x - (grid.x + grid.w) - letters_air).abs() < 0.01,
+        "the grid gives way with the letters' gap: grid {grid:?}, rail {rail:?}");
+    assert!(card.x + card.w <= rail.x - letters_air + 0.01, "the last column's poster stays clear: {card:?} vs {rail:?}");
+    assert_eq!((stop.x, stop.w), (rail.x, rail.w), "focus stops use the rect the rail draws");
+}
+
 #[test]
 fn retry_stop_matches_the_shared_measured_status_action_with_and_without_reason() {
     let _guard = nj_base::testlock::serial();

@@ -88,6 +88,19 @@ impl ListingSnapshot {
         self
     }
 
+    /// The listing ordered by `key` alone, as a section whose menu offers only that sort.
+    #[cfg(test)]
+    pub(crate) fn with_sort(mut self, key: &str, descending: bool) -> Self {
+        if let Some(data) = &mut self.data {
+            data.sorts = Arc::new(vec![SortEntry {
+                desc_key: String::new(), key: key.into(), title: key.into(), default_desc: false,
+            }]);
+            data.sort_idx = 0;
+            data.sort_desc = descending;
+        }
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_library_type(mut self, library_type: super::LibraryType) -> Self {
         if let Some(data) = &mut self.data {
