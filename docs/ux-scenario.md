@@ -276,14 +276,16 @@ pad back to the roster.
 Reached from any library pill in the top strip. A poster grid, four-way navigable, with:
 
 - **Sort** and **Filter** pills above the grid (left), each reading its current choice;
-- an **A–Z rail** down the right edge, which jumps the grid to a letter;
+- an **A–Z rail** down the right edge, which jumps the grid to a letter, or under a value or
+  date sort to that sort's band (rating, duration, plays, months, years, decades);
 - watched check marks on the cards.
 
 **CH ▲ / CH ▼ page the grid**, which is the fast way through a large library.
 
-**BACK here is ONE step to the head of the library, and a second leaves for Home.** From a shelf, a
-grid row, the Sort/Filter row or the A–Z rail, BACK returns to the top of the page — a deep shelf is
-as far from the head as a deep grid row is — and only from the head does it hand the screen back.
+**BACK here walks up to the head of the library, and from the head leaves for Home.** From a grid
+row below the first, BACK first glides to the first grid row in the same column, as UP does. From a
+shelf, the first grid row, the Sort/Filter row or the A–Z rail, it returns to the top of the page,
+and only from the head does it hand the screen back.
 (This said "two steps: to the tab row, then Home" until 2026-09-05. The Library is one continuous
 scroll now, with no fixed toolbar to walk up from and a tab track that never hides, so UP is the
 one-press route to the strip and BACK is about the DOCUMENT.)

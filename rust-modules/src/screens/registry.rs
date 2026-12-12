@@ -2353,7 +2353,11 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0x39e01c6cdad27075.
 // The player's Back motion gate keeps its last position and fixed anchor in the canon.
 // Previous pin: 0x36ae7fbdafba5dfd. Re-record incompatible replay anchors.
-const SCREEN_SHAPES_PIN: u64 = 0x29258008e3b6a0f8;
+// The Library records the frame a Back to the first grid row arrives on.
+// Previous pin: 0x36ae7fbdafba5dfd. Re-record incompatible replay anchors.
+// Integrated: both of the above (the player's alone pinned 0x29258008e3b6a0f8, the Library's
+// alone 0x34cbc04cb9bcba4e).
+const SCREEN_SHAPES_PIN: u64 = 0x4a44e8b28b5b57d3;
 
 #[cfg(test)]
 mod arg_tests {
