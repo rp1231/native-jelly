@@ -2351,7 +2351,9 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0x6c023cc81806fc82.
 // The Live TV tab records each channel's favourite mark and whether it shows only favourites.
 // Previous pin: 0x39e01c6cdad27075.
-const SCREEN_SHAPES_PIN: u64 = 0x36ae7fbdafba5dfd;
+// The Library records the frame a Back to the first grid row arrives on.
+// Previous pin: 0x36ae7fbdafba5dfd. Re-record incompatible replay anchors.
+const SCREEN_SHAPES_PIN: u64 = 0x34cbc04cb9bcba4e;
 
 #[cfg(test)]
 mod arg_tests {
