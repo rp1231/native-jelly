@@ -248,6 +248,11 @@ impl<'a> ListingView<'a> {
     pub(crate) fn library_type(self) -> super::LibraryType {
         self.0.data.as_ref().map_or(super::LibraryType::default(), |s| s.library_type)
     }
+    /// What this listing's rail describes in its current order (see [`super::rail_sort`]).
+    pub(crate) fn rail_sort(self) -> Option<crate::catalog::RailSort> {
+        let data = self.0.data.as_ref()?;
+        super::rail_sort(&data.sorts, data.sort_idx, data.sort_desc, data.library_type)
+    }
     pub(crate) fn rail_available(self) -> bool {
         self.id().is_some()
             && self.letters().len() > 1

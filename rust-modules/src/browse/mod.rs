@@ -409,6 +409,18 @@ impl LibraryType {
     }
 }
 
+/// What the rail beside a listing in this order describes: letters for the title order, a value
+/// sort's bands, or nothing. Before the menu arrives, the listed type's own default order counts.
+fn rail_sort(sorts: &[SortEntry], sort_idx: usize, descending: bool, library_type: LibraryType)
+    -> Option<crate::catalog::RailSort> {
+    let key = sorts.get(sort_idx).map(|sort| sort.key.as_str()).unwrap_or(match library_type {
+        LibraryType::Seasons => "seasonOrder",
+        LibraryType::Episodes => "showOrder",
+        _ => crate::catalog::RailSort::TITLE_KEY,
+    });
+    crate::catalog::RailSort::of(key, descending)
+}
+
 /// One sort-menu entry (from `Meta.Type[].Sort` — server-driven).
 #[derive(Clone)]
 pub(crate) struct SortEntry {
@@ -688,19 +700,14 @@ impl SecState {
     }
 
     fn rail_sort(&self) -> Option<crate::catalog::RailSort> {
-        let sort = self.sorts.get(self.sort_idx).map(|sort| sort.key.as_str()).unwrap_or(
-            match self.library_type {
-                LibraryType::Seasons => "seasonOrder",
-                LibraryType::Episodes => "showOrder",
-                _ => "titleSort",
-            });
-        crate::catalog::RailSort::of(sort, self.sort_desc)
+        rail_sort(&self.sorts, self.sort_idx, self.sort_desc, self.library_type)
     }
 
     /// The order and filters as applied now: a type the filters do not apply to lists unfiltered.
     fn letters_key(&self) -> LettersKey {
         let order = self.sorts.get(self.sort_idx).and_then(|sort| {
-            (sort.key != "titleSort" || self.sort_desc).then(|| (sort.key.clone(), self.sort_desc))
+            (crate::catalog::RailSort::of(&sort.key, self.sort_desc) != Some(crate::catalog::RailSort::Title))
+                .then(|| (sort.key.clone(), self.sort_desc))
         });
         LettersKey {
             unwatched: self.library_type.filters() && self.unwatched,

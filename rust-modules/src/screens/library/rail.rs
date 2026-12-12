@@ -24,7 +24,7 @@ pub(super) struct RailPart {
 /// The listing's rail is one of bands (a value sort's ladder) rather than of letters; the grid
 /// reserves the wider track for it from the sort alone, before the bands themselves arrive.
 pub(super) fn banded(view: crate::stores::browse::ListingView<'_>) -> bool {
-    view.sorts().get(view.sort_index()).is_some_and(|sort| sort.key != "titleSort")
+    view.rail_sort().is_some_and(|sort| sort != crate::catalog::RailSort::Title)
 }
 
 impl RailPart {

@@ -297,9 +297,12 @@ pub(crate) enum RailSort {
 }
 
 impl RailSort {
+    /// The title order's sort key: the one order whose rail is letters rather than bands.
+    pub(crate) const TITLE_KEY: &'static str = "titleSort";
+
     pub(crate) fn of(key: &str, descending: bool) -> Option<Self> {
         Some(match key {
-            "titleSort" if !descending => Self::Title,
+            Self::TITLE_KEY if !descending => Self::Title,
             "audienceRating" => Self::Rating,
             "rating" => Self::CriticRating,
             "duration" => Self::Duration,
