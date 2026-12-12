@@ -87,9 +87,15 @@ fn credit_row(c: &Credit, server_name: Option<String>) -> TRow {
         .chevron(c.local.is_some())
 }
 
+/// How far the credits table's frame (and the fade along its top edge) starts above the strip's
+/// foot. It was the table's own `TOP_PAD` until the even row padding (Plyn #1710) cut that to
+/// 9 px; the frame keeps its 20 px so the fade still clears the strip, and the rows inherit the
+/// tighter air inside it.
+const FRAME_LIFT: f32 = 20.0;
+
 fn table_frame(measure: &dyn Measure) -> Rect {
     let l = route_layout(measure);
-    let top = l.sectioned_table().y + STRIP_BAND - crate::ui::table::TOP_PAD;
+    let top = l.sectioned_table().y + STRIP_BAND - FRAME_LIFT;
     Rect::new(
         l.content.x,
         top,
