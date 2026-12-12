@@ -2675,6 +2675,24 @@ mod tests {
         assert!(!failure_actions(FailureKind::DecisionRefused, retryable(&ps)).contains(&A::PlayAutomatically));
     }
 
+    /// **Live TV gets the same way forward** (Plyn #1556). A channel resolves through the same
+    /// `build_stream` as a film, so a Disabled-mode refusal of its conversion freezes Disabled on the
+    /// session, and the channel's request is what *Switch to Auto and play* resolves again. Read
+    /// from the live session itself, with no `can_retry` supplied by the test.
+    #[test]
+    fn a_live_tv_refusal_under_disabled_offers_play_automatically() {
+        use crate::catalog::session::DirectPlayMode;
+        use FailureAction as A;
+        let mut ps = crate::route::live_session_for_test(&[("ch1", "1"), ("ch2", "2")], "ch1");
+        assert!(crate::route::is_live(&ps), "the fixture is a Live TV play");
+        crate::route::set_direct_play_mode_for_test(&mut ps, DirectPlayMode::Disabled);
+        let cx = failure_context(&ps);
+        assert!(cx.can_retry && cx.direct_play_disabled && !cx.forced, "{cx:?}");
+        assert_eq!(failure_actions(FailureKind::DecisionRefused, cx), [A::PlayAutomatically, A::ChangeQuality, A::Back]);
+        assert_eq!(failure_actions(FailureKind::PlaybackInterrupted, cx), [A::TryAgain, A::ChangeQuality, A::Back],
+            "a dropped channel is a stall, not a refusal");
+    }
+
     #[test]
     fn acb_pause_resume_cannot_overtake_the_bind_transaction() {
         assert!(!acb_playstate_ready(shared::Stage::Playing));
