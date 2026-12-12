@@ -2035,6 +2035,37 @@ pub(crate) fn info_art(detail: &Detail) -> &str {
     if detail.thumb.is_empty() { &detail.art } else { &detail.thumb }
 }
 
+#[cfg(test)]
+mod info_art_tests {
+    use super::*;
+
+    fn playing(d: Detail) -> Option<NowPlaying> {
+        let mut state = MetadataState::default();
+        state.current = Some(d);
+        sync_now_playing(&mut state);
+        state.now
+    }
+
+    /// **The player's Info panel shows a movie's POSTER** (Plyn #1661, issue #9): the movie arm of
+    /// the playing descriptor carries `thumb`, and the landscape backdrop only stands in for a
+    /// movie the server gave no poster. An episode keeps its own 16:9 still.
+    #[test]
+    fn the_info_panel_shows_a_movies_poster_and_its_backdrop_only_without_one() {
+        let movie = |thumb: &str| Detail {
+            rk: "m".into(), kind: "movie".into(), title: "Movie".into(),
+            thumb: thumb.into(), art: "/backdrop".into(), ..Default::default()
+        };
+        assert_eq!(playing(movie("/poster")).map(|n| n.thumb).as_deref(), Some("/poster"));
+        assert_eq!(playing(movie("")).map(|n| n.thumb).as_deref(), Some("/backdrop"), "no poster: the backdrop");
+        // The panel's own fallback when nothing is playing answers the same way.
+        assert_eq!(info_art(&movie("/poster")), "/poster");
+        assert_eq!(info_art(&movie("")), "/backdrop");
+
+        let episode = Detail { kind: "episode".into(), thumb: "/still".into(), art: "/show-backdrop".into(), ..movie("") };
+        assert_eq!(playing(episode).map(|n| n.thumb).as_deref(), Some("/still"));
+    }
+}
+
 /// Refresh `now_playing` from `current()` — call after a leaf `load_detail` (Continue-Watching /
 /// off-catalog play, where `current()` becomes the played leaf). A show/season load leaves it None.
 fn sync_now_playing(state: &mut MetadataState) {
