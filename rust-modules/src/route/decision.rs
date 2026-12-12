@@ -6302,6 +6302,27 @@ pub(crate) fn playback_preview_with_capability_for_test(
     playback_preview_with_capability(d, Some(capability))
 }
 
+/// Whether Play would put this page's video on the panel AS Dolby Vision — the fact the Detail
+/// identity row's dynamic-range chip names.
+pub(crate) fn detail_presents_dolby_vision(d: &crate::metadata::Detail) -> bool {
+    detail_presents_dolby_vision_with(d, None)
+}
+
+fn detail_presents_dolby_vision_with(
+    d: &crate::metadata::Detail,
+    _capability: Option<nj_platform::devcaps::dv::DvCapability>,
+) -> bool {
+    d.dovi.present
+}
+
+#[cfg(test)]
+pub(crate) fn detail_presents_dolby_vision_with_capability_for_test(
+    d: &crate::metadata::Detail,
+    capability: nj_platform::devcaps::dv::DvCapability,
+) -> bool {
+    detail_presents_dolby_vision_with(d, Some(capability))
+}
+
 static PLAY_GEN: AtomicU32 = AtomicU32::new(0);
 static PLAY_BUSY: AtomicBool = AtomicBool::new(false);
 struct PlayLanding {
