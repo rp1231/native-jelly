@@ -302,7 +302,8 @@ impl LibraryScreen {
     fn sync<H: LibraryLike>(&mut self, cx: &Cx<'_, H>) {
         let listing = H::listing(cx);
         self.listed = listing.library_type();
-        self.layout = self.layout.with_episodes(self.listed == crate::browse::LibraryType::Episodes);
+        self.layout = self.layout.with_episodes(self.listed == crate::browse::LibraryType::Episodes)
+            .with_banded_rail(rail::banded(listing));
         let directory = H::directory(cx);
         let identity = listing.id().map(|id| LibrarySectionIdentity { sid: id.sid, key: id.section });
         let epoch = listing.id().map(|id| id.epoch).or(directory.epoch());
@@ -487,12 +488,13 @@ impl LibraryScreen {
             // An empty answer keeps the heading row: its TYPE chip is how the reader leaves an
             // empty listing (no collections, no episodes) for one that has something in it.
             || (self.section.is_some() && self.wanted_kind.is_none() && self.readout == Readout::Empty);
-        let episodes = self.layout.is_episodes();
+        let (episodes, banded) = (self.layout.is_episodes(), self.layout.is_banded_rail());
         self.layout = if self.readout == Readout::Failed {
             Layout::failed(!self.libraries.is_empty(), &pitches)
         } else { Layout::new(!self.libraries.is_empty(), &pitches, rows, grid_head) }.with_episodes(episodes)
-            .with_grid_bands(self.pair.detail.band_geometry());
+            .with_banded_rail(banded).with_grid_bands(self.pair.detail.band_geometry());
         self.target_layout = Layout::new(!self.libraries.is_empty(), &targets, rows, grid_head).with_episodes(episodes)
+            .with_banded_rail(banded)
             .with_grid_focus(grid_focus.map(|index| index / self.layout.cols()));
         if self.grid_reset_pending {
             self.scroll_target = self.target_layout.row_reveal(0);

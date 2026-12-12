@@ -22,13 +22,46 @@ pub(super) const GRID_HEAD_H: f32 = crate::ui::consts::TITLE_DY
 pub(super) const GRID_PITCH: f32 = CARD_H
     + crate::ui::card_row::LABEL_BAND_COLLAPSED
     + crate::ui::consts::UNDER_LABEL_AIR;
+/// Where every rail's track ends: the right safe margin. Letters and bands share this edge, and a
+/// wider track grows leftwards from it.
+pub(super) const RAIL_RIGHT: f32 = SCR_W - MARGIN_X;
 pub(super) const RAIL_TRACK_W: f32 = 44.0;
+/// A rail of bands' track: wide enough for the focus pill around its longest labels
+/// ("Unplayed", "2026-11", "1990s") at the rail's caption size.
+pub(super) const BAND_TRACK_W: f32 = 112.0;
 pub(super) const RAIL_PITCH: f32 = 34.0;
 pub(super) const RAIL_CAP_PAD: f32 = 10.0;
+/// The air the focus pill keeps between itself and the track's edges.
+pub(super) const RAIL_FOCUS_INSET: f32 = 3.0;
+/// The focus pill's height: a letter's pill is then a circle filling the letters' track.
+pub(super) const RAIL_FOCUS_H: f32 = RAIL_TRACK_W - 2.0 * RAIL_FOCUS_INSET;
+/// The track's corner radius, concentric with the focus pill's ends at either track width.
+pub(super) const RAIL_TRACK_R: f32 = RAIL_FOCUS_H * 0.5 + RAIL_FOCUS_INSET;
 pub(super) const RAIL_BAND: f32 = RAIL_TRACK_W + theme::space::XS;
-pub(super) const GRID_RIGHT: f32 = SCR_W - MARGIN_X - RAIL_BAND;
-pub(super) const GRID_GAP: f32 =
-    (GRID_RIGHT - MARGIN_X - COLS as f32 * CARD_W) / (COLS as f32 - 1.0);
+/// The posters' right edge beside the letters (the controls above the grid keep it for any rail).
+pub(super) const GRID_RIGHT: f32 = RAIL_RIGHT - RAIL_BAND;
+#[cfg(test)]
+pub(super) const GRID_GAP: f32 = grid_gap(GRID_RIGHT);
+
+/// The track width of a rail of letters, or of bands when `banded`.
+pub(super) const fn rail_track_w(banded: bool) -> f32 {
+    if banded { BAND_TRACK_W } else { RAIL_TRACK_W }
+}
+
+/// The rail's track: ending at [`RAIL_RIGHT`], as wide as [`rail_track_w`].
+pub(super) fn rail_track(y: f32, height: f32, banded: bool) -> crate::ui::Rect {
+    let w = rail_track_w(banded);
+    crate::ui::Rect::new(RAIL_RIGHT - w, y, w, height)
+}
+
+/// The posters' right edge beside a rail: the track and the letters' `XS` of air before it.
+pub(super) const fn grid_right(banded: bool) -> f32 {
+    RAIL_RIGHT - rail_track_w(banded) - theme::space::XS
+}
+
+const fn grid_gap(right: f32) -> f32 {
+    (right - MARGIN_X - COLS as f32 * CARD_W) / (COLS as f32 - 1.0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Block {
@@ -50,16 +83,18 @@ pub(super) struct Layout {
     /// heading for its read-out, so the read-out scrolls with the page and never lands on a shelf.
     pub empty: bool,
     episodes: bool,
+    /// The rail beside the grid is a rail of bands, whose wider track the posters give way to.
+    banded: bool,
     pitches: [f32; MAX_SHELVES],
     grid_bands: [GridBand; MAX_GRID_BANDS],
 }
 
 impl Layout {
-    pub(super) const SHAPE: &'static str = "LibraryLayout{libraries:bool,shelves:u32,rows:u32,grid_head:bool,status:bool,empty:bool,episodes:bool,pitches:[f32;12],grid_bands:[(row:u32,expansion:f32)]}";
+    pub(super) const SHAPE: &'static str = "LibraryLayout{libraries:bool,shelves:u32,rows:u32,grid_head:bool,status:bool,empty:bool,episodes:bool,banded:bool,pitches:[f32;12],grid_bands:[(row:u32,expansion:f32)]}";
 
     pub(super) fn write(&self, c: &mut nj_machine::machine::Canon) {
-        let Self { libraries, shelves, rows, grid_head, status, empty, episodes, pitches, grid_bands } = self;
-        c.bool(*libraries).u32(*shelves as u32).u32(*rows as u32).bool(*grid_head).bool(*status).bool(*empty).bool(*episodes);
+        let Self { libraries, shelves, rows, grid_head, status, empty, episodes, banded, pitches, grid_bands } = self;
+        c.bool(*libraries).u32(*shelves as u32).u32(*rows as u32).bool(*grid_head).bool(*status).bool(*empty).bool(*episodes).bool(*banded);
         for pitch in pitches { c.f32(*pitch); }
         c.seq(grid_bands.iter().filter(|band| band.row != usize::MAX).count());
         for band in grid_bands.iter().filter(|band| band.row != usize::MAX) {
@@ -80,6 +115,7 @@ impl Layout {
             status: false,
             empty: false,
             episodes: false,
+            banded: false,
             pitches,
             grid_bands: [GridBand::CLOSED; MAX_GRID_BANDS],
         }
@@ -90,6 +126,13 @@ impl Layout {
     }
 
     pub(super) fn with_episodes(self, episodes: bool) -> Self { Self { episodes, ..self } }
+
+    pub(super) fn with_banded_rail(self, banded: bool) -> Self { Self { banded, ..self } }
+
+    pub(super) fn is_banded_rail(&self) -> bool { self.banded }
+
+    /// The posters' right edge: clear of this layout's rail, letters or bands.
+    pub(super) fn grid_right(&self) -> f32 { grid_right(self.banded) }
 
     pub(super) fn with_grid_bands(mut self, bands: [GridBand; MAX_GRID_BANDS]) -> Self {
         self.grid_bands = bands;
@@ -124,11 +167,11 @@ impl Layout {
     pub(super) fn style(&self) -> RowStyle {
         let style = if self.episodes {
             let base = RowStyle::EPISODE;
-            let w = (GRID_RIGHT - MARGIN_X - (EPISODE_COLS - 1) as f32 * base.gap)
+            let w = (self.grid_right() - MARGIN_X - (EPISODE_COLS - 1) as f32 * base.gap)
                 / EPISODE_COLS as f32;
             RowStyle { w, h: w * base.h / base.w, ..base }
-        } else { RowStyle { gap: GRID_GAP, ..RowStyle::HOME } };
-        style.with_right_reserve(SCR_W - GRID_RIGHT)
+        } else { RowStyle { gap: grid_gap(self.grid_right()), ..RowStyle::HOME } };
+        style.with_right_reserve(SCR_W - self.grid_right())
     }
 
     pub(super) fn card_w(&self) -> f32 { self.style().w }

@@ -2359,7 +2359,9 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0x36ae7fbdafba5dfd.
 // Integrated: all three of the above (the player's alone pinned 0x29258008e3b6a0f8, the
 // Library's alone 0x34cbc04cb9bcba4e, Search's alone 0x62b55e2e290c520f).
-const SCREEN_SHAPES_PIN: u64 = 0x74453ea3cd6278e1;
+// The Library's layout records whether its rail is one of bands (the grid gives way to its track).
+// Previous pin: 0x74453ea3cd6278e1. Re-record incompatible replay anchors.
+const SCREEN_SHAPES_PIN: u64 = 0x281135709a734ead;
 
 #[cfg(test)]
 mod arg_tests {
