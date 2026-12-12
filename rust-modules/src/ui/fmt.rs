@@ -4,6 +4,11 @@
 
 pub(crate) fn converts_on_server() -> &'static str { nj_platform::i18n::msg::core_converts_on_server() }
 
+/// The separator between the parts of one printed line — `S2 · E5 · 8 min left` — spaced middot.
+/// One spelling for the joins that build such lines in text (Continue Watching's caption and
+/// footer, the episode address); a line whose dot is a different ink is `widgets::dotted_run`.
+pub(crate) const DOT_SEP: &str = " \u{00b7} ";
+
 /// Compact duration for meta lines — "2h 15m" / "45m" (Info card tags, player HUD context).
 pub(crate) fn dur_short(ms: i64) -> String {
     let mins = (ms / 60_000).max(0);
@@ -148,7 +153,7 @@ pub(crate) fn episode_address(season: i64, index: i64) -> String {
     if index > 0 {
         parts.push(nj_platform::i18n::msg::core_episode(index));
     }
-    parts.join(" \u{b7} ")
+    parts.join(DOT_SEP)
 }
 
 /// A collection's size — `"1 item"`, `"12 items"`. ONE formatter for the collection page's meta
@@ -189,7 +194,7 @@ pub(crate) fn shared_by(handle: &str) -> Option<String> {
 /// they read identically to the first. It was three separate literals before, with nothing keeping
 /// them in step.
 pub(crate) fn episode_kicker(season: i64, index: i64, title: &str) -> String {
-    format!("{} \u{b7} {title}", episode_ordinal(season, index))
+    format!("{}{DOT_SEP}{title}", episode_ordinal(season, index))
 }
 
 /// The media badge for a video version — `"4K"` / `"1080p"` / `"SD"`, or None when the item has no

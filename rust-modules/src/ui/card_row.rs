@@ -970,14 +970,14 @@ fn cw_caption(m: &TileFacts<'_>) -> Option<std::ffi::CString> {
     let s = if let Some(resume) = m.resume {
         let left = crate::ui::fmt::time_left(resume.left_ms);
         match address {
-            Some(a) => format!("{a} · {left}"),
-            None if is_episode && !m.show_title.is_empty() => format!("{} · {left}", m.show_title),
+            Some(a) => format!("{a}{}{left}", crate::ui::fmt::DOT_SEP),
+            None if is_episode && !m.show_title.is_empty() => format!("{}{}{left}", m.show_title, crate::ui::fmt::DOT_SEP),
             None => left,
         }
     } else if is_episode {
         let new = nj_platform::i18n::msg::widgets_card_new_episode();
         match address {
-            Some(a) => format!("{a} · {new}"),
+            Some(a) => format!("{a}{}{new}", crate::ui::fmt::DOT_SEP),
             None if m.show_title.is_empty() => new.to_string(),
             None => nj_platform::i18n::msg::widgets_card_show_new_episode(m.show_title),
         }
@@ -1001,7 +1001,7 @@ pub(crate) fn continue_footer<'a>(m: &TileFacts<'a>) -> (&'a str, Option<String>
         None => None,
     };
     let tail: Vec<String> = [cw_address(m), state].into_iter().flatten().collect();
-    (name, (!tail.is_empty()).then(|| tail.join(" \u{00b7} ")))
+    (name, (!tail.is_empty()).then(|| tail.join(crate::ui::fmt::DOT_SEP)))
 }
 
 /// The episode address a Continue Watching line leads its state with: `S2 · E5`, for a numbered
@@ -1057,7 +1057,7 @@ pub(crate) fn draw_continue_still(
     let line = match state {
         Some(state) if name.is_empty() => measure.fit_line(&state, budget, sz, false),
         Some(state) => {
-            let tail = format!(" \u{00b7} {state}");
+            let tail = format!("{}{state}", crate::ui::fmt::DOT_SEP);
             let room = budget - measure.width_str(&tail, sz, false);
             let name = if room > 0.0 {
                 measure.fit_line(name, room, sz, false).to_string_lossy().into_owned()

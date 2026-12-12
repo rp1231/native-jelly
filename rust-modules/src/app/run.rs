@@ -935,7 +935,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             sym,
             wcode,
             (state & 0xff) == 1,
-            state & 0x100 != 0,
+            state & KEY_STATE_REPEAT != 0,
         ));
         // **Does the TREE own this key?** (phase 5b, `app/bridge.rs`'s coexistence
         // contract.) Asked once, here, above all three edges — because the dispatcher's
@@ -979,7 +979,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // A repeat is only a repeat if we watched the key go down. See `App::down_sym`:
         // the system keyboard eats key-ups, so the driver stamps 0x100 on presses that are
         // the FIRST of their own gesture, and dropping those loses one press in two.
-        if state & 0x100 != 0 && sym == app.down_sym {
+        if state & KEY_STATE_REPEAT != 0 && sym == app.down_sym {
             if tree_owns_key {
                 // **Item 13 survives the migration, and only the DIRECTIONS are gated.**
                 // A held key repeats every ~50 ms; a settings row or a line of reading
@@ -1072,7 +1072,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // neither answered nor dismissed, and selecting the tile again comes back to it.
         if tree_owns_key {
             // Ingress has already identified this as a fresh edge.
-            let state = if ordered_player_key { state & !0x100 } else { state };
+            let state = if ordered_player_key { state & !KEY_STATE_REPEAT } else { state };
             app.inputs.push(super::bridge::key_input(sym, wcode, state, tree_tick, nj_machine::machine::Source::Sdl));
             return;
         }
