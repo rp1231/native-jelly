@@ -171,14 +171,14 @@ pub(crate) fn retry_failed_playback(
     }
 }
 
-/// **The failure read-out's fix for Force Direct Play** — `FailureAction::PlayAutomatically`.
+/// **The failure read-out's fix for Force or Disabled Direct Play** — `FailureAction::PlayAutomatically`.
 ///
-/// A PERSISTENT switch, deliberately, not a one-shot: Force is what made this play fail, and it
-/// would make the next unsupported file fail the same way. The preference moves to Auto now (the
+/// A PERSISTENT switch, deliberately, not a one-shot: Force (or Disabled) is what made this play
+/// fail, and it would make the next unsupported file fail the same way. The preference moves to Auto now (the
 /// in-memory value every later resolve reads) and is saved on the storage worker exactly as the
 /// Settings row saves it (`app::preferences`' `DirectPlay` arm), since the frame may not block on
 /// storage. The retry resolves under Auto explicitly rather than inheriting the failed attempt's
-/// Force, which a plain retry keeps on purpose.
+/// Force or Disabled, which a plain retry keeps on purpose.
 pub(crate) fn play_automatically(
     ps: &mut crate::route::PlaybackSession,
     pa: &mut crate::player::adapter::PlayerAdapter,

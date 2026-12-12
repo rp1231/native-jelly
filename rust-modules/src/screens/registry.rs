@@ -2351,7 +2351,9 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0x6c023cc81806fc82.
 // The Live TV tab records each channel's favourite mark and whether it shows only favourites.
 // Previous pin: 0x39e01c6cdad27075.
-const SCREEN_SHAPES_PIN: u64 = 0x36ae7fbdafba5dfd;
+// Previous pin: 0x36ae7fbdafba5dfd.
+// Search records whether its query failed (the read-out's *Try again*, Plyn #1556).
+const SCREEN_SHAPES_PIN: u64 = 0x62b55e2e290c520f;
 
 #[cfg(test)]
 mod arg_tests {

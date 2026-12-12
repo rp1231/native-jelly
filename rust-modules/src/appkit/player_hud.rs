@@ -2660,7 +2660,7 @@ mod tests {
     }
 
     fn readout_of(e: &crate::player::ErrorShape) -> FailureReadout {
-        let cx = crate::player::FailureContext { forced: true, can_retry: true, repair_idle: true };
+        let cx = crate::player::FailureContext { forced: true, direct_play_disabled: false, can_retry: true, repair_idle: true };
         FailureReadout::of(e, crate::player::failure_actions(e.kind, cx), "0.7.0 · webOS 4.5 · code".into())
     }
 
@@ -2703,23 +2703,27 @@ mod tests {
         assert!(FOOTER_TOP + line_box < SCR_H - theme::space::XL + 1.0);
     }
 
-    /// **Every row fits the screen, in every shipped language**: the longest row each kind can
-    /// draw, measured with the device's advances, stays inside the read-out's width.
+    /// **Every row fits the screen, in every shipped language**: every distinct row the failure
+    /// table can produce (`every_failure_row`), measured with the device's advances, stays inside
+    /// the read-out's width.
     #[test]
     fn every_failure_row_fits_the_screen_in_every_language() {
         use nj_base::fontcov::advances::ShippedMeasure;
         use crate::ui::fit::HEADROOM;
         use nj_platform::i18n::{language_on_this_thread_for_test, Preference};
         use crate::player::FailureAction as A;
-        let rows: [&[A]; 3] = [
-            &[A::PlayAutomatically, A::TryAgain, A::Back],
-            &[A::TryAgain, A::ChangeQuality, A::Back],
-            &[A::Repair, A::Back],
-        ];
+        // Every row the table can produce (the distinct ones), so a change to `failure_actions` is width-checked.
+        let mut rows: Vec<Vec<A>> = Vec::new();
+        for (_, _, row) in crate::player::every_failure_row() {
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+        assert!(rows.contains(&vec![A::PlayAutomatically, A::ChangeQuality, A::Back]), "the Disabled refusal row is enumerated");
         let mut out = Vec::new();
         for language in [Preference::En, Preference::Es, Preference::Be, Preference::Ru] {
             let _guard = language_on_this_thread_for_test(language);
-            for row in rows {
+            for row in &rows {
                 let labels: Vec<&'static std::ffi::CStr> = row.iter().map(|a| failure_action_label(*a)).collect();
                 let o = StatusOverlay::new(Rect::FULL, c"", StatusKind::Failed).page(crate::ui::icons::Icon::Alert).reason(c"x").row(&labels);
                 let frames = o.row_frames_measured(&ShippedMeasure);
